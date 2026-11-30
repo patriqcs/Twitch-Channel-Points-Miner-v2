@@ -50,7 +50,10 @@ jobs:
         with:
           context: .
           file: Dockerfile.webredeem
-          push: true
+          # Push mit Docker-Medientypen statt OCI: Unraids Update-Check fragt das
+          # Manifest ohne "oci.image.manifest.v1" im Accept-Header an; ein nacktes
+          # OCI-Manifest beantwortet ghcr dann mit 404 ("not available" im Docker-Tab).
+          outputs: type=registry,oci-mediatypes=false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64
