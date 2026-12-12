@@ -384,3 +384,15 @@ CI-Workflows grün, beide Container auf Unraid laufen mit den aktuellen Images.
    testen" gibt es auf der Chat-Einlösen-Seite).
 3. Optional: Items/Cooldowns nach den ersten Live-Erfahrungen nachjustieren
    (zusätzlich gelten die Cooldowns der Seite „Einlösen" pro Account/global).
+
+## 2026-12-13 nachts: gleiche Belohnungen zählen nacheinander (14e537b)
+
+- Nach drei Subs liegen drei „Great Ball“ (je 20 min an 3 Tagen) in einer Kampagne.
+  Gemessen: Twitch zählt davon nur einen zurzeit und sucht ihn selbst aus; ein Ball
+  einer anderen Kampagne (Poké Ball) zählt gleichzeitig mit.
+- `quest.twins` / `quest.counting_twin`: die Sitzung hängt sich an den zählenden
+  Zwilling um, statt Stillstand zu melden; `forecast` rechnet Zwillinge nacheinander.
+- Bälle werden nicht „geöffnet“: der Inhalt (Abzeichen) kommt mit dem dritten vollen Tag.
+- Hype-Truhe (Hype Train) ist im Client nur eine Animation, die Belohnung ist schon
+  vergeben; keine Automatik nötig.
+- Emote-Kisten aus Subs wurden im Regelbetrieb automatisch geöffnet (3 Stück).
