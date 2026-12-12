@@ -13,7 +13,8 @@
   (z. B. 30 bei 60 min/Fenster) heißt „nie fertig“ – rollierende Fenster verfallen; der Zeitplan zeigt das.
 - **Sammlung:** `GET /api/quest/collection` (Besitz + Herkunft aus laufenden Kampagnen + Datum aus den
   Modul-Events, dazu „fehlt noch“). Klick legt ein Abzeichen im Chat an: `POST /api/quest/badge`
-  (`ChatSettings_SelectGlobalBadge {badgeSetID, badgeSetVersion}` / `…DeselectGlobalBadge`). **Mutation nicht live getestet.**
+  (`ChatSettings_SelectGlobalBadge {badgeSetID, badgeSetVersion}` / `…DeselectGlobalBadge`). Auswählen live
+  geprüft 12.12. (pikachu und zurück auf unicorn-tachanka); Ablegen ungetestet.
 - **Watch-Streaks:** `batchGetWatchStreaks` alle 30 min, Reiter „Streaks“. `QUEST_STREAK_RESCUE` (an): ist ein Streak
   ausgesetzt und der Kanal live, schaut das Modul dort 12 min (eigene Watch-Sitzung `kind: rescue`, je Kanal
   höchstens alle 6 h). **Ungeprüft**, ob Twitch das als Rettung wertet (am 12.12. war kein Streak ausgesetzt);
@@ -23,6 +24,9 @@
   Kampagne freigegeben wurde; 24 h gültig). Verknüpfte Gruppen werden farmbar (Auto-Art „Spielgegenstände“,
   Default aus) und bei Status `CLAIMABLE` eingelöst: `claimDropRewards {dropInstanceID: "<userID>#<campaignID>#<groupID>"}`.
   **Einlösen ungetestet** — der Account hat kein verknüpftes Spielkonto (3 Stichproben: nicht verknüpft).
+- **Ausgerollt 12.12. 18:49** (509ad5a, enthält auch 050358e: kein Miner-Absturz mehr beim Start). WG/Env geprüft,
+  Modul schaut wieder, alle neuen Endpunkte liefern, Seite ohne JS-Fehler.
+- Offen: Streak-Rettung und Einlösen von Spielgegenständen an einem echten Fall beobachten; Pliprin-Start nach dem Poké Ball.
 - Trockenläufe im Container nur noch mit abgeschalteten Schreibern (siehe scratch `dry2.py`-Muster: `_log`,
   `set_list`, `set_setting` ersetzt).
 
