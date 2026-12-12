@@ -34,6 +34,16 @@
 - **UI:** Abschnitte, Filter nach Belohnungsart und Bedingung, Suche, je Belohnung Bild/Bedingung/Fortschritt
   und Klartext-Grund, warum sie nicht läuft („Braucht zuerst Plinfa. Herkunft: Poké Ball …“).
 - Sub-Belohnungen und Spielgegenstände werden nur angezeigt, nie gefarmt (das Modul kauft keine Subs).
+- **Ausgerollt 12.12.** (a4ecb17 + 7ffb7ad, Container per `update_container` neu erstellt, WG/Env geprüft).
+  Live verifiziert: 7 gesperrte Pokémon-Stufen + D&D-Badge werden nicht mehr geschaut; erster echter Anstoß
+  einer fremden Kampagne: „Return to RuneScape“ zählt (12/60 min nach ~12 min auf feyhnix).
+- **Befund beim Ausrollen:** Nicht jede zählende Kampagne erscheint in `viewerRewardDropCampaignsInProgress`
+  (RuneScape zählte, stand nie im Inventar) → erster Versuch endete als falscher „Stillstand“. Seit 7ffb7ad
+  kommt der laufende Stand solcher Seed-Lanes aus dem Kanal-Fortschritt des geschauten Kanals (jede Minute).
+- Nebenbei (050358e, **noch nicht im laufenden Container**): Miner stürzte beim Start mit ZeroDivisionError ab,
+  wenn ein klassischer Drop im Inventar 0 Pflichtminuten hat (patriQcs, heilte sich per Auto-Restart selbst).
+- Offen: Kisten-Öffnen live testen (Knopf im Tab; 8 Kisten liegen bereit); prüfen, ob die Pokémon-Stufe
+  Pliprin nach Abschluss des Poké Balls (voraussichtlich 13.12. abends) von allein startet.
 
 ## Neu (2026-11-22, „Badges“-Tab farmt auch GTA VI — Kampagnen ohne Lane; dazu Kampagnen-Erkennung mit Freigabe; beides ausgerollt 22.11.)
 
