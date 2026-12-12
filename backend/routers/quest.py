@@ -22,6 +22,9 @@ class QuestConfig(BaseModel):
     pool_raw: str | None = None
     max_minutes: int | None = None
     stall_minutes: int | None = None
+    auto_new: bool | None = None
+    auto_types: list[str] | None = None
+    auto_max_minutes: int | None = None
 
 
 class SelectBody(BaseModel):
@@ -57,6 +60,13 @@ def put_config(body: QuestConfig, session: Session = Depends(get_session)):
         quest.set_setting(session, quest.MAX_MINUTES_KEY, str(body.max_minutes))
     if body.stall_minutes is not None:
         quest.set_setting(session, quest.STALL_MINUTES_KEY, str(body.stall_minutes))
+    if body.auto_new is not None:
+        quest.set_setting(session, quest.AUTO_NEW_KEY, "1" if body.auto_new else "0")
+    if body.auto_types is not None:
+        quest.set_list(session, quest.AUTO_TYPES_KEY,
+                       [t for t in body.auto_types if t in quest.REWARD_TYPES])
+    if body.auto_max_minutes is not None:
+        quest.set_setting(session, quest.AUTO_MAX_KEY, str(body.auto_max_minutes))
     session.commit()
     quest_manager.poke()
     return quest.get_config(session)
@@ -65,6 +75,21 @@ def put_config(body: QuestConfig, session: Session = Depends(get_session)):
 @router.get("/status")
 def get_status():
     return quest_manager.status()
+
+
+@router.get("/campaigns")
+def get_campaigns(items: bool = False):
+    """items=1 nimmt reine Spielgegenstand-Kampagnen dazu (große Antwort)."""
+    return quest_manager.campaigns_view(items=items)
+
+
+@router.post("/chests/open")
+def open_chests():
+    """Alle ungeöffneten Legendäre-Emote-Kisten öffnen."""
+    res = quest_manager.open_chests()
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "Fehler")
+    return res
 
 
 @router.post("/refresh")

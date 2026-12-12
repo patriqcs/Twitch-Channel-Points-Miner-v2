@@ -41,10 +41,16 @@ CAMPAIGNS_ON_KEY = "QUEST_CAMPAIGNS_ON"    # Kampagnen-IDs: von Hand freigegeben
 CAMPAIGNS_OFF_KEY = "QUEST_CAMPAIGNS_OFF"  # Kampagnen-IDs: von Hand abgeschaltet
 AUTO_KEYS_KEY = "QUEST_AUTO_KEYS"          # Spiel-/Marken-Schlüssel: „immer farmen"
 SEEN_KEY = "QUEST_CAMPAIGNS_SEEN"          # schon gemeldete Kampagnen-IDs
+AUTO_NEW_KEY = "QUEST_AUTO_NEW"            # neue Kampagnen ohne Rückfrage farmen
+AUTO_TYPES_KEY = "QUEST_AUTO_TYPES"        # JSON-Liste der Belohnungsarten dafür
+AUTO_MAX_KEY = "QUEST_AUTO_MAX_MINUTES"    # Deckel: Schauminuten je Belohnung
 
 DEFAULT_ACCOUNT = "patriQcs"
 DEFAULT_MAX_MINUTES = 35
 DEFAULT_STALL_MINUTES = 8
+REWARD_TYPES = ("badge", "emote", "chest", "code", "item")
+DEFAULT_AUTO_TYPES = ["badge", "emote", "chest"]
+DEFAULT_AUTO_MAX = 240
 
 GERMAN_NAMES = {
     "pichu": "Pichu", "pikachu": "Pikachu", "raichu": "Raichu",
@@ -52,6 +58,22 @@ GERMAN_NAMES = {
     "charmander": "Glumanda", "charmeleon": "Glutexo", "charizard": "Glurak",
     "squirtle": "Shiggy", "wartortle": "Schillok", "blastoise": "Turtok",
     "gastly": "Nebulak", "haunter": "Alpollo", "gengar": "Gengar",
+    "piplup": "Plinfa", "prinplup": "Pliprin", "empoleon": "Impoleon",
+    "psyduck": "Enton", "golduck": "Entoron",
+    "slowpoke": "Flegmon", "slowbro": "Lahmus",
+    "munchlax": "Mampfaxo", "snorlax": "Relaxo",
+}
+
+# Entwicklung -> Vorstufe (Twitch-setIDs). Twitch liefert die Vorbedingung nicht
+# als Feld (nur „erfüllt ja/nein"), deshalb steht die Kette hier von Hand.
+EVOLVES_FROM = {
+    "pikachu": "pichu", "raichu": "pikachu",
+    "ivysaur": "bulbasaur", "venusaur": "ivysaur",
+    "charmeleon": "charmander", "charizard": "charmeleon",
+    "wartortle": "squirtle", "blastoise": "wartortle",
+    "haunter": "gastly", "gengar": "haunter",
+    "prinplup": "piplup", "empoleon": "prinplup",
+    "golduck": "psyduck", "slowbro": "slowpoke", "snorlax": "munchlax",
 }
 
 
@@ -123,7 +145,18 @@ def get_config(session: Session) -> dict:
         "campaigns_on": get_list(session, CAMPAIGNS_ON_KEY),
         "campaigns_off": get_list(session, CAMPAIGNS_OFF_KEY),
         "auto_keys": get_list(session, AUTO_KEYS_KEY),
+        "auto_new": (_get(session, AUTO_NEW_KEY, "1") or "1").strip().lower()
+        in ("1", "true", "yes", "on"),
+        "auto_types": _auto_types(session),
+        "auto_max_minutes": _as_int(_get(session, AUTO_MAX_KEY, DEFAULT_AUTO_MAX),
+                                    DEFAULT_AUTO_MAX, 15, 3000),
     }
+
+
+def _auto_types(session: Session) -> list:
+    if session.get(AppSetting, AUTO_TYPES_KEY) is None:
+        return list(DEFAULT_AUTO_TYPES)
+    return [t for t in get_list(session, AUTO_TYPES_KEY) if t in REWARD_TYPES]
 
 
 # ---------------------------------------------------------------- GQL texts
@@ -174,6 +207,17 @@ GQL_OWNED_BADGES = (
     "query PokemonOwnedBadges { currentUser { id availableBadges { id setID title "
     "imageURL(size: QUADRUPLE) } } }"
 )
+# Legendäre Emotes (seit 2026-12-09, intern „Emote Leveling"): Sammlung und
+# ungeöffnete Kisten. Aus den Web-Bundles rekonstruiert (2026-12-12).
+GQL_LEGENDARY = (
+    "query LegendaryEmoteSeason($channelID: ID) { legendaryEmoteSeason(channelID: $channelID) { "
+    "id campaign { id name } emotePool { tier isOwned emote { id token } } "
+    "userProgress { chestInventory { chestType unopenedCount } } } }"
+)
+GQL_OPEN_CHESTS = (
+    "mutation EmoteLevelingOpenChests($input: OpenChestsInput!) { "
+    "openChests(input: $input) { txnID error { code message } } }"
+)
 GQL_STREAM_INFO = (
     "query VideoPlayerStreamInfoOverlayChannel($channel: String!) { "
     "user(login: $channel) { id broadcastSettings { id title game { id name displayName } } "
@@ -182,8 +226,9 @@ GQL_STREAM_INFO = (
 # Verzeichnis-Fallback: größte Live-Streams einer Kategorie (bevorzugt deutsch),
 # falls im Kanal-Pool gerade niemand in einer zählenden Kategorie live ist.
 GQL_DIRECTORY = (
-    "query QuestDirectory($id: ID!, $langs: [String!]) { game(id: $id) { id displayName "
-    "streams(first: 15, options: {sort: VIEWER_COUNT, languages: $langs}) { edges { node { "
+    "query QuestDirectory($id: ID!, $langs: [String!], $filters: [SystemFilter!]) { "
+    "game(id: $id) { id displayName streams(first: 15, options: {sort: VIEWER_COUNT, "
+    "languages: $langs, systemFilters: $filters}) { edges { node { "
     "id viewersCount language broadcaster { id login displayName } game { id displayName } } } } } }"
 )
 GQL_PLAYBACK_TOKEN = (
@@ -238,6 +283,8 @@ class Lane:
     pool: list = field(default_factory=list)   # [{name, thumbnail, badge_set}] bei Truhen
     seed: bool = False      # aus der Kampagnenliste, noch nicht im Inventar (Fortschritt unbekannt)
     enabled: bool = True    # False = Kampagne von Hand abgeschaltet
+    checked: bool = True    # False = Seed, dessen echter Stand noch nicht geprüft ist
+    locked: bool = False    # Twitch führt die Gruppe für den Account (noch) nicht
 
     @property
     def key(self) -> str:
@@ -265,6 +312,7 @@ class Lane:
             "badge_set": self.badge_set, "key": self.key,
             "trackless": self.trackless, "pool": list(self.pool),
             "seed": self.seed, "enabled": self.enabled,
+            "checked": self.checked, "locked": self.locked,
         }
 
 
@@ -311,6 +359,7 @@ def parse_campaigns(data: dict, now: "datetime | None" = None,
             lane = _lane_from_group(camp, g)
             if lane is not None:
                 lane.seed = kind == "seed"
+                lane.checked = kind != "seed"
                 seen_groups.add(g.get("id"))
                 known_campaigns.add(camp.get("id"))
                 lanes.append(lane)
@@ -364,23 +413,114 @@ def campaign_auto_key(camp: dict) -> tuple:
     return "", ""
 
 
-def campaign_state(campaign_id: str, auto_key: str, in_inventory: bool, cfg: dict) -> str:
-    """on | off | new. Abschalten von Hand gewinnt; sonst zählt Freigabe von Hand,
-    Dauerfreigabe des Spiels oder dass die Kampagne schon begonnen wurde."""
+def campaign_decision(campaign_id: str, auto_key: str, in_inventory: bool, cfg: dict,
+                      camp: "dict | None" = None) -> tuple:
+    """(Zustand, Grund). Zustand on | off | new; Grund hand | spiel | begonnen | auto | "".
+
+    Abschalten von Hand gewinnt; sonst zählt Freigabe von Hand, Dauerfreigabe des
+    Spiels oder dass die Kampagne schon begonnen wurde. Als Letztes greift die
+    Auto-Freigabe neuer Kampagnen (`camp` = Eintrag aus parse_discovery)."""
     if campaign_id in (cfg.get("campaigns_off") or []):
-        return "off"
+        return "off", "hand"
     if campaign_id in (cfg.get("campaigns_on") or []):
-        return "on"
+        return "on", "hand"
     if auto_key and auto_key in (cfg.get("auto_keys") or []):
-        return "on"
-    return "on" if in_inventory else "new"
+        return "on", "spiel"
+    if in_inventory:
+        return "on", "begonnen"
+    if camp is not None and auto_eligible(camp, cfg):
+        return "on", "auto"
+    return "new", ""
+
+
+def campaign_state(campaign_id: str, auto_key: str, in_inventory: bool, cfg: dict,
+                   camp: "dict | None" = None) -> str:
+    return campaign_decision(campaign_id, auto_key, in_inventory, cfg, camp)[0]
+
+
+def auto_eligible(camp: dict, cfg: dict) -> bool:
+    """Darf eine neue Kampagne ohne Rückfrage gefarmt werden? Nur wenn reines
+    Zuschauen reicht, die Belohnungsart freigegeben ist und keine Belohnung mehr
+    Schauzeit verlangt als der Deckel."""
+    if not cfg.get("auto_new") or not camp.get("startable"):
+        return False
+    if not set(camp.get("auto_types") or []) & set(cfg.get("auto_types") or []):
+        return False
+    return int(camp.get("max_group_minutes") or 0) <= int(cfg.get("auto_max_minutes") or 0)
+
+
+def reward_type(reward: dict) -> str:
+    """Twitch-distributionType -> badge | emote | chest | code | item | other."""
+    return {"BADGE": "badge", "EMOTE": "emote", "POOL": "chest", "CODE": "code",
+            "DIRECT_ENTITLEMENT": "item"}.get((reward.get("distributionType") or "").upper(), "other")
+
+
+def requirement_text(kind: str, minutes: int, repeat: int, subs: int) -> str:
+    if kind == "watch":
+        if repeat > 1:
+            return f"{minutes} min zuschauen an {repeat} Tagen"
+        return f"{minutes} min zuschauen"
+    if kind == "sub":
+        return f"{subs} Sub{'s' if subs != 1 else ''} (neu oder verschenkt)"
+    if kind == "event_triggered":
+        return "Ereignis im Stream"
+    return kind or "unbekannt"
+
+
+def _describe_group(camp: dict, g: dict) -> dict:
+    """Eine rewardGroup in Anzeigeform: Bedingung, Belohnungen, ob anstoßbar."""
+    pc = g.get("progressCriteria") or {}
+    req = pc.get("requirements") or {}
+    rc = pc.get("repeatableConfig") or {}
+    kind = (pc.get("requirementType") or "").lower()
+    cats = [c for c in (pc.get("categories") or []) if c.get("id")]
+    minutes = int(req.get("minutesWatched") or 0)
+    repeat = int(rc.get("repeatableTimes") or 1)
+    subs = int(req.get("subs") or 0)
+    rewards = []
+    thumb = ""
+    for r in g.get("rewards") or []:
+        thumb = thumb or (r.get("thumbnailURL") or "")
+        rewards.append({
+            "name": r.get("name") or "", "type": reward_type(r),
+            "thumbnail": r.get("thumbnailURL") or "",
+            "badge_set": ((r.get("dropDetail") or {}).get("badge") or {}).get("setID") or "",
+            "pool": [{"name": pr.get("name") or "", "thumbnail": pr.get("thumbnailURL") or "",
+                      "badge_set": ((pr.get("dropDetail") or {}).get("badge") or {}).get("setID") or ""}
+                     for pr in ((r.get("pool") or {}).get("rewards") or [])],
+        })
+    name = g.get("name") or (rewards[0]["name"] if rewards else "") or camp.get("name") or ""
+    return {
+        "id": g.get("id") or "", "name": name, "name_de": german_name(name), "kind": kind,
+        "minutes": minutes, "repeat": repeat, "subs": subs,
+        "requirement": requirement_text(kind, minutes, repeat, subs),
+        "thumbnail": thumb, "rewards": rewards,
+        "types": sorted({r["type"] for r in rewards}),
+        "categories": [c.get("displayName") or "" for c in cats[:3]],
+        "category_count": len(cats),
+        "category_ids": sorted(str(c["id"]) for c in cats),
+        "channel_bound": bool(pc.get("channels")),
+        "track": g.get("track") or "", "lane": g.get("lane") or "",
+        "needs_selection": bool(g.get("track")) and not pc.get("isAutoProgressable"),
+        "startable": kind == "watch" and bool(minutes) and bool(cats) and _startable(g),
+    }
+
+
+def group_badge_sets(group: dict) -> set:
+    out = set()
+    for r in group.get("rewards") or []:
+        out.add(r.get("badge_set") or "")
+        out |= {p.get("badge_set") or "" for p in r.get("pool") or []}
+    out.discard("")
+    return out
 
 
 def parse_discovery(data: dict, now: "datetime | None" = None) -> list:
-    """`GQL_DISCOVERY`-Antwort -> Kampagnen, die das Modul farmen könnte: mindestens
-    eine Schau-Gruppe mit Kategorie, deren Belohnung bei Twitch liegt. Reine
-    Spielgegenstände (klassische Drops, brauchen ein verknüpftes Spielkonto) und
-    reine Sub-Belohnungen fallen raus."""
+    """`GQL_DISCOVERY`-Antwort -> ALLE laufenden und angekündigten Kampagnen mit
+    ihren Gruppen (Bedingung + Belohnungen). `startable` sagt, ob das Modul die
+    Kampagne von sich aus farmen kann: Schau-Gruppe mit Kategorie, deren Belohnung
+    bei Twitch liegt. Spielgegenstände (brauchen ein verknüpftes Spielkonto) und
+    Sub-Belohnungen werden nur angezeigt."""
     now = now or datetime.now(timezone.utc)
     out = []
     for camp in (data or {}).get("dropsCampaigns") or []:
@@ -389,29 +529,15 @@ def parse_discovery(data: dict, now: "datetime | None" = None) -> list:
         end = _parse_dt(camp.get("endAt"))
         if end is not None and end <= now:
             continue
-        groups = []
-        manual = []     # Schau-Gruppen, die das Modul nicht selbst beginnen kann
-        badge_sets = set()
-        for g in camp.get("rewardGroups") or []:
-            if not _twitch_reward(g):
-                continue
-            lane = _lane_from_group(camp, g)
-            if lane is None:
-                continue
-            badge_sets |= {p.get("badge_set") for p in lane.pool} | {lane.badge_set}
-            (groups if _startable(g) else manual).append({
-                "name": lane.name, "minutes": lane.required_minutes,
-                "repeat": lane.repeat_times, "thumbnail": lane.thumbnail,
-                "categories": lane.category_names[:3],
-                "category_count": len(lane.category_names),
-            })
-        # Kampagnen in unbekannter Form nicht verschweigen: ohne anstoßbare Gruppe
-        # werden sie als „von Hand beginnen" gelistet statt weggefiltert.
-        startable = bool(groups)
-        if not groups:
-            groups = manual
+        groups = [_describe_group(camp, g) for g in camp.get("rewardGroups") or []]
+        groups = [g for g in groups if g["rewards"]]
         if not groups:
             continue
+        can = [g for g in groups if g["startable"]]
+        badge_sets = set()
+        for g in groups:
+            if g["kind"] == "watch":
+                badge_sets |= group_badge_sets(g)
         key, label = campaign_auto_key(camp)
         start = _parse_dt(camp.get("startAt"))
         out.append({
@@ -419,14 +545,198 @@ def parse_discovery(data: dict, now: "datetime | None" = None) -> list:
             "brand": (camp.get("brandName") or "").strip(),
             "game": ((camp.get("game") or {}).get("displayName") or ""),
             "image": camp.get("imageURL") or "",
+            "description": (camp.get("description") or "").strip(),
+            "details_url": camp.get("detailsURL") or "",
             "start": start.isoformat() if start else None,
             "end": end.isoformat() if end else None,
             "upcoming": bool(start and start > now),
             "auto_key": key, "auto_label": label,
-            "groups": groups, "startable": startable, "badge_sets": sorted(badge_sets - {""}), "raw": camp,
+            "groups": groups, "startable": bool(can),
+            "types": sorted({t for g in groups for t in g["types"]}),
+            "auto_types": sorted({t for g in can for t in g["types"]}),
+            "max_group_minutes": max((g["minutes"] * g["repeat"] for g in can), default=0),
+            "badge_sets": sorted(badge_sets), "raw": camp,
         })
     out.sort(key=lambda c: c["end"] or "9999")
     return out
+
+
+# ---------------------------------------------------------------- availability
+def parse_availability(campaigns: "list | None") -> dict:
+    """`DropChannelCampaignsProgress` -> group_id -> {"locked", "self"}.
+
+    Anders als die Kampagnenliste zeigt der Kanal-Fortschritt den echten Stand:
+    `self` fehlt (null), solange die Vorbedingung nicht erfüllt ist (Alpollo ohne
+    Nebulak); fertige Gruppen stehen als CLAIMED drin. Gruppen, die der Account
+    gar nicht verdienen kann, fehlen ganz (das wertet der Aufrufer)."""
+    out = {}
+    for camp in campaigns or []:
+        for g in camp.get("rewardGroups") or []:
+            me = g.get("self")
+            locked = me is None or not me.get("hasPreconditionsMet")
+            out[g.get("id") or ""] = {"locked": locked, "self": me}
+    out.pop("", None)
+    return out
+
+
+def _read_self(lane: Lane, me: dict) -> None:
+    win = me.get("currentWindow") or {}
+    lane.status = me.get("status") or ""
+    lane.minutes = int(me.get("currentMinutesWatched") or 0)
+    lane.grants = int(me.get("grantCount") or 0)
+    lane.window_start = _parse_dt(win.get("startedAt"))
+    lane.window_end = _parse_dt(win.get("expiresAt"))
+    lane.next_eligible = _parse_dt(me.get("nextEligibleAt"))
+    lane.preconditions_met = bool(me.get("hasPreconditionsMet"))
+    lane.earned = bool(me.get("earnedReward"))
+
+
+def apply_availability(lanes: list, avail: dict) -> None:
+    """Echten Stand auf Seed-Lanes legen (deren `self` aus der Liste ist ein Platzhalter)."""
+    for lane in lanes:
+        if not lane.seed:
+            continue
+        info = avail.get(lane.group_id)
+        if info is None:
+            lane.checked = False
+            continue
+        lane.checked = True
+        lane.locked = bool(info.get("locked"))
+        if lane.locked:
+            lane.preconditions_met = False
+        elif info.get("self"):
+            _read_self(lane, info["self"])
+
+
+def group_from_lane(lane: Lane) -> dict:
+    """Anzeige-Gruppe für eine Lane, deren Kampagne die Liste nicht (mehr) führt."""
+    kind = "chest" if lane.pool else "badge"
+    return {
+        "id": lane.group_id, "name": lane.name, "name_de": german_name(lane.name),
+        "kind": "watch", "minutes": lane.required_minutes, "repeat": lane.repeat_times,
+        "subs": 0, "requirement": requirement_text("watch", lane.required_minutes,
+                                                   lane.repeat_times, 0),
+        "thumbnail": lane.thumbnail,
+        "rewards": [{"name": lane.name, "type": kind, "thumbnail": lane.thumbnail,
+                     "badge_set": lane.badge_set, "pool": list(lane.pool)}],
+        "types": [kind], "categories": lane.category_names[:3],
+        "category_count": len(lane.category_names), "category_ids": sorted(lane.categories),
+        "channel_bound": False, "track": lane.track, "lane": lane.lane,
+        "needs_selection": not lane.trackless, "startable": True,
+    }
+
+
+TIER_ORDER = ["UNCOMMON", "RARE", "EPIC", "DIVINE"]
+
+
+def parse_legendary(data: dict) -> "dict | None":
+    """`LegendaryEmoteSeason` -> {name, pool, chests} oder None, wenn es für den
+    Account keine Saison gibt (Funktion nicht freigeschaltet)."""
+    season = (data or {}).get("legendaryEmoteSeason") or {}
+    if not season.get("campaign"):
+        return None
+    pool = []
+    for e in season.get("emotePool") or []:
+        em = e.get("emote") or {}
+        if not em.get("id"):
+            continue
+        pool.append({
+            "token": em.get("token") or "", "tier": (e.get("tier") or "UNKNOWN").upper(),
+            "owned": bool(e.get("isOwned")),
+            "image": f"https://static-cdn.jtvnw.net/emoticons/v2/{em['id']}/default/dark/2.0",
+        })
+    rank = {t: i for i, t in enumerate(TIER_ORDER)}
+    pool.sort(key=lambda x: (rank.get(x["tier"], 9), x["token"]))
+    chests = {"free": 0, "paid": 0, "ftue": 0}
+    for c in ((season.get("userProgress") or {}).get("chestInventory") or []):
+        k = (c.get("chestType") or "").lower()
+        if k in chests:
+            chests[k] = int(c.get("unopenedCount") or 0)
+    return {"name": (season.get("campaign") or {}).get("name") or "Legendary Emotes",
+            "pool": pool, "chests": chests}
+
+
+def prerequisite_set(group: dict) -> str:
+    """setID des Abzeichens, das für diese Gruppe schon im Besitz sein muss ("" = unbekannt/keins)."""
+    for s in sorted(group_badge_sets(group)):
+        if s in EVOLVES_FROM:
+            return EVOLVES_FROM[s]
+    return ""
+
+
+def reward_sources(campaigns: list) -> dict:
+    """setID -> [{campaign, group, requirement, kind}]: wo ein Abzeichen herkommt.
+    Je Gruppenname und Bedingungsart nur die günstigste Variante (1 Sub statt 1/2/3)."""
+    best = {}
+    for c in campaigns:
+        for g in c["groups"]:
+            cost = g["subs"] if g["kind"] == "sub" else g["minutes"] * g["repeat"]
+            src = {"campaign": c["name"], "group": g["name"], "kind": g["kind"],
+                   "requirement": g["requirement"]}
+            for s in group_badge_sets(g):
+                key = (s, g["name"], g["kind"])
+                if key not in best or cost < best[key][0]:
+                    best[key] = (cost, src)
+    out = {}
+    for (s, _, _), (_, src) in best.items():
+        out.setdefault(s, []).append(src)
+    return out
+
+
+def group_view(g: dict, lane: "dict | None", info: "dict | None", owned: set,
+               watching: bool) -> dict:
+    """Zustand einer Gruppe für die Oberfläche.
+
+    done | running | waiting | ready | locked | sub | item | manual"""
+    sets = group_badge_sets(g)
+    me = (info or {}).get("self") or {}
+    minutes = lane["minutes"] if lane else int(me.get("currentMinutesWatched") or 0)
+    grants = lane["grants"] if lane else int(me.get("grantCount") or 0)
+    done = bool(lane and lane["done"]) or bool(sets and sets <= owned) \
+        or (me.get("status") or "").upper() == "CLAIMED" or bool(me.get("earnedReward"))
+    locked = bool(lane and lane.get("locked")) or bool(info and info.get("locked"))
+    if lane and not lane.get("seed") and not lane.get("preconditions_met"):
+        locked = True
+    if done:
+        state = "done"
+    elif watching:
+        state = "running"
+    elif g["kind"] != "watch":
+        state = "sub" if g["kind"] == "sub" else "manual"
+    elif g["types"] == ["item"]:
+        state = "item"
+    elif locked:
+        state = "locked"
+    elif lane and (lane.get("day_complete") or lane.get("blocked_until")):
+        state = "waiting"
+    elif g["startable"] or lane:
+        state = "ready"
+    else:
+        state = "manual"
+    # absent: Twitch führt die Gruppe für den Account gar nicht (Region, Kontingent,
+    # fehlende Vorstufe) -- anders als "Vorbedingung nicht erfüllt" (self fehlt).
+    return {"state": state, "watched": minutes, "grants": grants,
+            "absent": state == "locked" and bool(info and info.get("absent")),
+            "checked": bool(info) or bool(lane and not lane.get("seed"))}
+
+
+def campaign_bucket(camp: dict, state: str) -> str:
+    """upcoming | running | active | available | blocked | subs | items | done — Abschnitt im Tab."""
+    if camp.get("upcoming"):
+        return "upcoming"
+    states = [g["state"] for g in camp["groups"]]
+    if "running" in states:
+        return "running"
+    rest = [g for g in camp["groups"] if g["state"] != "done"]
+    if not rest:
+        return "done"
+    if any(g["state"] in ("ready", "waiting") for g in rest):
+        return "active" if state == "on" else "available"
+    if all(g["state"] == "item" or g.get("types") == ["item"] for g in rest):
+        return "items"
+    if all(g["state"] == "sub" for g in rest):
+        return "subs"
+    return "blocked"
 
 
 def _lane_from_group(camp: dict, g: dict):
@@ -443,8 +753,6 @@ def _lane_from_group(camp: dict, g: dict):
     if (not g.get("track") or not g.get("lane")) and not pc.get("categories"):
         return None
     rc = pc.get("repeatableConfig") or {}
-    me = g.get("self") or {}
-    win = me.get("currentWindow") or {}
     rewards = g.get("rewards") or []
     thumb = ""
     badge_set = ""
@@ -457,7 +765,7 @@ def _lane_from_group(camp: dict, g: dict):
                 "name": pr.get("name") or "", "thumbnail": pr.get("thumbnailURL") or "",
                 "badge_set": ((pr.get("dropDetail") or {}).get("badge") or {}).get("setID") or "",
             })
-    return Lane(
+    lane = Lane(
         group_id=g.get("id") or "",
         name=g.get("name") or (rewards[0].get("name") if rewards else "") or camp.get("name") or "",
         track=g.get("track") or "", lane=g.get("lane") or "",
@@ -466,24 +774,21 @@ def _lane_from_group(camp: dict, g: dict):
         required_minutes=int(req.get("minutesWatched") or 20),
         repeat_times=int(rc.get("repeatableTimes") or 1),
         reset_seconds=int(rc.get("resetIntervalSeconds") or 86400),
-        status=me.get("status") or "",
-        minutes=int(me.get("currentMinutesWatched") or 0),
-        grants=int(me.get("grantCount") or 0),
-        window_start=_parse_dt(win.get("startedAt")),
-        window_end=_parse_dt(win.get("expiresAt")),
-        next_eligible=_parse_dt(me.get("nextEligibleAt")),
-        preconditions_met=bool(me.get("hasPreconditionsMet")) if g.get("self") else False,
-        earned=bool(me.get("earnedReward")),
         categories={str(c.get("id")) for c in (pc.get("categories") or []) if c.get("id")},
         category_names=[c.get("displayName") for c in (pc.get("categories") or [])
                         if c.get("displayName")],
         thumbnail=thumb, badge_set=badge_set, pool=pool,
     )
+    if g.get("self"):
+        _read_self(lane, g["self"])
+    lane.locked = bool(g.get("self")) and not lane.preconditions_met
+    return lane
 
 
 # ---------------------------------------------------------------- lane state
 def lane_done(lane: Lane) -> bool:
-    return lane.earned or lane.grants >= lane.repeat_times
+    return (lane.earned or lane.grants >= lane.repeat_times
+            or (lane.status or "").upper() == "CLAIMED")
 
 
 def day_complete(lane: Lane, now: datetime) -> bool:
@@ -628,20 +933,28 @@ def watch_outcome(lane: Lane, start_minutes: int, started_at: datetime,
     return "continue"
 
 
-def pick_from_directory(edges: list, categories: set, exclude: "set | None" = None):
-    """Login des größten Live-Streams aus einer Verzeichnis-Antwort, dessen Kategorie zählt."""
+def directory_best(edges: list, categories: set, exclude: "set | None" = None):
+    """Größter Live-Stream einer Verzeichnis-Antwort, dessen Kategorie zählt:
+    {"id", "login"} des Kanals oder None."""
     exclude = exclude or set()
     best, best_v = None, -1
     for e in edges or []:
         n = (e or {}).get("node") or {}
         game = n.get("game") or {}
-        login = (n.get("broadcaster") or {}).get("login")
+        b = n.get("broadcaster") or {}
+        login = b.get("login")
         if not login or login in exclude or str(game.get("id")) not in categories:
             continue
         v = int(n.get("viewersCount") or 0)
         if v > best_v:
-            best, best_v = login, v
+            best, best_v = {"id": b.get("id"), "login": login}, v
     return best
+
+
+def pick_from_directory(edges: list, categories: set, exclude: "set | None" = None):
+    """Login des größten Live-Streams aus einer Verzeichnis-Antwort, dessen Kategorie zählt."""
+    best = directory_best(edges, categories, exclude)
+    return best["login"] if best else None
 
 
 # ---------------------------------------------------------------- player session (Edge-Tracking)

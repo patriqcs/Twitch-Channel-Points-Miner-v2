@@ -512,20 +512,25 @@ def _item_group():
     return g
 
 
-def test_parse_discovery_keeps_only_watch_campaigns_with_twitch_side_rewards():
+def test_parse_discovery_lists_everything_but_marks_only_twitch_watch_rewards_startable():
     sub = _gta_group()
     sub["id"] = "grp-sub"
     sub["progressCriteria"]["requirementType"] = "SUB"
+    sub["progressCriteria"]["requirements"] = {"minutesWatched": None, "subs": 2}
     data = {"dropsCampaigns": [
         _listed("camp-gta", "GTAVI Launch Celebration", [_gta_group(), sub]),
         _listed("camp-items", "November Drops", [_item_group()]),
         _listed("camp-sub", "Sub Badge", [sub]),
         _listed("camp-old", "Vorbei", [_gta_group()], end="2026-11-01T00:00:00Z"),
     ]}
-    found = quest.parse_discovery(data, now=NOW)
-    assert [c["id"] for c in found] == ["camp-gta"]
-    assert [g["name"] for g in found[0]["groups"]] == ["GTA DVD Drops"]
-    assert found[0]["upcoming"] is False
+    found = {c["id"]: c for c in quest.parse_discovery(data, now=NOW)}
+    assert set(found) == {"camp-gta", "camp-items", "camp-sub"}
+    assert found["camp-gta"]["startable"] is True and found["camp-gta"]["upcoming"] is False
+    assert [(g["kind"], g["startable"]) for g in found["camp-gta"]["groups"]] == [
+        ("watch", True), ("sub", False)]
+    assert found["camp-gta"]["groups"][1]["requirement"] == "2 Subs (neu oder verschenkt)"
+    assert found["camp-items"]["startable"] is False and found["camp-items"]["types"] == ["item"]
+    assert found["camp-sub"]["startable"] is False
 
 
 def test_campaign_auto_key_prefers_game_then_single_category_then_brand():
@@ -584,3 +589,113 @@ def test_parse_discovery_lists_unstartable_badge_campaigns_as_manual():
     by = {c["id"]: c for c in found}
     assert by["camp-odd"]["startable"] is False and len(by["camp-odd"]["groups"]) == 1
     assert by["camp-gta"]["startable"] is True
+
+
+# ---------------------------------------------------------------- echter Stand / Auto-Freigabe
+
+def test_reward_type_maps_twitch_distribution_types():
+    kinds = [quest.reward_type({"distributionType": t})
+             for t in ("BADGE", "EMOTE", "POOL", "CODE", "DIRECT_ENTITLEMENT", "NEU")]
+    assert kinds == ["badge", "emote", "chest", "code", "item", "other"]
+
+
+def test_availability_locks_groups_without_self_and_reads_real_progress():
+    haunter = _group("Haunter", "lane-gastly")
+    haunter["self"] = None
+    claimed = _group("Charmeleon", "lane-char", minutes=20, grants=3, status="CLAIMED",
+                     earned={"id": "r"})
+    avail = quest.parse_availability([{"id": "c", "rewardGroups": [haunter, claimed]}])
+    assert avail["grp-haunter"]["locked"] is True
+    assert avail["grp-charmeleon"]["locked"] is False
+
+    empty = {"currentUser": {"inventory": {"viewerRewardDropCampaignsInProgress": []}}}
+    seeds = [_listed("camp-evo", "Pokemon Evolutions", [
+        _group("Haunter", "lane-gastly"), _group("Charmeleon", "lane-char"),
+        _group("Snorlax", "lane-munchlax")])]
+    lanes = quest.parse_campaigns(empty, now=NOW, seeds=seeds)
+    quest.apply_availability(lanes, avail)
+    by = {l.name: l for l in lanes}
+    assert by["Haunter"].locked and quest.ready_at(by["Haunter"], NOW) is None
+    assert quest.lane_done(by["Charmeleon"]) and by["Charmeleon"].checked
+    assert by["Snorlax"].checked is False          # noch nicht geprüft -> erst prüfen, dann schauen
+
+
+def test_auto_new_respects_switch_types_and_minute_cap():
+    emote = _gta_group()
+    emote["rewards"][0]["distributionType"] = "EMOTE"
+    camp = quest.parse_discovery({"dropsCampaigns": [_listed("c", "Emote", [emote])]}, now=NOW)[0]
+    need = camp["max_group_minutes"]
+    cfg = {"auto_new": True, "auto_types": ["emote"], "auto_max_minutes": need}
+    assert quest.campaign_decision("c", "", False, cfg, camp) == ("on", "auto")
+    assert quest.campaign_state("c", "", False, {**cfg, "auto_new": False}, camp) == "new"
+    assert quest.campaign_state("c", "", False, {**cfg, "auto_types": ["badge"]}, camp) == "new"
+    assert quest.campaign_state("c", "", False, {**cfg, "auto_max_minutes": need - 1}, camp) == "new"
+    assert quest.campaign_state("c", "", False, {**cfg, "campaigns_off": ["c"]}, camp) == "off"
+    items = quest.parse_discovery({"dropsCampaigns": [_listed("i", "Items", [_item_group()])]}, now=NOW)[0]
+    assert quest.campaign_state("i", "", False, {**cfg, "auto_types": ["item"]}, items) == "new"
+
+
+def test_group_view_and_bucket():
+    camp = quest.parse_discovery({"dropsCampaigns": [_listed("c", "Evo", [
+        _group("Haunter", "lane-gastly"), _group("Pikachu", "lane-pichu")])]}, now=NOW)[0]
+    haunter, pikachu = camp["groups"]
+    assert quest.prerequisite_set(haunter) == "gastly"
+    v = quest.group_view(haunter, None, {"locked": True, "self": None}, set(), False)
+    assert v["state"] == "locked"
+    assert quest.group_view(pikachu, None, None, {"pikachu"}, False)["state"] == "done"
+    assert quest.group_view(pikachu, None, None, set(), True)["state"] == "running"
+    assert quest.group_view(pikachu, None, None, set(), False)["state"] == "ready"
+
+    def bucket(states, state="on", upcoming=False):
+        return quest.campaign_bucket({"upcoming": upcoming, "groups": [{"state": s} for s in states]}, state)
+    assert bucket(["done", "done"]) == "done"
+    assert bucket(["done", "locked"]) == "blocked"
+    assert bucket(["ready", "locked"]) == "active"
+    assert bucket(["waiting"], state="new") == "available"
+    assert bucket(["item", "done"]) == "items"
+    assert quest.campaign_bucket({"groups": [{"state": "sub", "types": ["item"]}]}, "new") == "items"
+    assert quest.campaign_bucket({"groups": [{"state": "sub", "types": ["badge"]}]}, "new") == "subs"
+    assert bucket(["sub", "locked"]) == "blocked"
+    assert bucket(["running", "ready"]) == "running"
+    assert bucket(["ready"], upcoming=True) == "upcoming"
+
+
+def test_reward_sources_names_where_a_badge_comes_from():
+    ball = _gta_group()
+    ball["name"] = "Poké Ball"
+    ball["rewards"] = [{"id": "p", "name": "Poké Ball", "distributionType": "POOL", "dropDetail": None,
+                        "pool": {"id": "x", "rewards": [{"id": "y", "name": "Piplup", "thumbnailURL": "",
+                                 "dropDetail": {"badge": {"id": "b", "setID": "piplup"}}}]}}]
+    camps = quest.parse_discovery({"dropsCampaigns": [_listed("c", "Holiday", [ball])]}, now=NOW)
+    src = quest.reward_sources(camps)["piplup"]
+    assert src[0]["group"] == "Poké Ball" and "zuschauen" in src[0]["requirement"]
+
+
+def test_reward_sources_keep_cheapest_variant_per_group_and_kind():
+    def ball(gid, subs):
+        g = _gta_group()
+        g["id"] = gid
+        g["name"] = "Great Ball"
+        g["progressCriteria"]["requirementType"] = "SUB"
+        g["progressCriteria"]["requirements"] = {"minutesWatched": None, "subs": subs}
+        g["rewards"] = [{"id": "p", "name": "Great Ball", "distributionType": "POOL", "dropDetail": None,
+                         "pool": {"id": "x", "rewards": [{"id": "y", "name": "Psyduck", "thumbnailURL": "",
+                                  "dropDetail": {"badge": {"id": "b", "setID": "psyduck"}}}]}}]
+        return g
+    camps = quest.parse_discovery({"dropsCampaigns": [
+        _listed("c", "Holiday", [ball("a", 2), ball("b", 1), ball("c", 3)])]}, now=NOW)
+    src = quest.reward_sources(camps)["psyduck"]
+    assert [s["requirement"] for s in src] == ["1 Sub (neu oder verschenkt)"]
+
+
+def test_parse_legendary_counts_chests_and_sorts_pool_by_rarity():
+    data = {"legendaryEmoteSeason": {"id": "s", "campaign": {"id": "s", "name": "Legendary Emotes"},
+            "emotePool": [{"tier": "DIVINE", "isOwned": False, "emote": {"id": "e2", "token": "KappaDivine"}},
+                          {"tier": "RARE", "isOwned": True, "emote": {"id": "e1", "token": "LULRare"}}],
+            "userProgress": {"chestInventory": [{"chestType": "PAID", "unopenedCount": 7},
+                                                {"chestType": "FREE", "unopenedCount": 1}]}}}
+    out = quest.parse_legendary(data)
+    assert [e["token"] for e in out["pool"]] == ["LULRare", "KappaDivine"]
+    assert out["pool"][0]["owned"] and "e1" in out["pool"][0]["image"]
+    assert out["chests"] == {"free": 1, "paid": 7, "ftue": 0}
+    assert quest.parse_legendary({"legendaryEmoteSeason": None}) is None

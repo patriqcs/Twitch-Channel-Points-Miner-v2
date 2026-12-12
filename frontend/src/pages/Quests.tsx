@@ -1,22 +1,36 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type QuestCampaign, type QuestConfig, type QuestLane, type QuestStatus } from "@/lib/api";
+import {
+  api, type QuestCampaign, type QuestConfig, type QuestGroup, type QuestRewardType, type QuestStatus,
+} from "@/lib/api";
 import { Button, Card, Input, Textarea } from "@/components/ui";
 import { cn } from "@/lib/utils";
 
-// Evolutionslinien (Twitch-setIDs). Stufe 0 = Starter-Badge (nur Besitz), danach Lanes.
-const LINES: { key: string; title: string; stages: string[] }[] = [
-  { key: "charmander", title: "Glumanda-Linie", stages: ["charmander", "charmeleon", "charizard"] },
-  { key: "bulbasaur", title: "Bisasam-Linie", stages: ["bulbasaur", "ivysaur", "venusaur"] },
-  { key: "squirtle", title: "Shiggy-Linie", stages: ["squirtle", "wartortle", "blastoise"] },
-  { key: "pichu", title: "Pichu-Linie", stages: ["pichu", "pikachu"] },
-  { key: "gastly", title: "Nebulak-Linie", stages: ["gastly", "haunter", "gengar"] },
+const TYPE_LABEL: Record<QuestRewardType, string> = {
+  badge: "Abzeichen", emote: "Emotes", chest: "Truhen", code: "Codes", item: "Spielgegenstände", other: "Sonstiges",
+};
+const TYPE_TONE: Record<QuestRewardType, string> = {
+  badge: "bg-violet-500/15 text-violet-300", emote: "bg-amber-500/15 text-amber-300",
+  chest: "bg-sky-500/15 text-sky-300", code: "bg-teal-500/15 text-teal-300",
+  item: "bg-zinc-700/60 text-zinc-300", other: "bg-zinc-700/60 text-zinc-300",
+};
+const FILTER_TYPES: QuestRewardType[] = ["badge", "emote", "chest", "code", "item"];
+const AUTO_TYPES: QuestRewardType[] = ["badge", "emote", "chest", "code"];
+
+type Bucket = QuestCampaign["bucket"];
+const SECTIONS: { key: Bucket; title: string; hint: string; open: boolean }[] = [
+  { key: "running", title: "Läuft gerade", hint: "", open: true },
+  { key: "active", title: "Wird gefarmt", hint: "freigegeben, das Modul arbeitet sie nach Frist ab", open: true },
+  { key: "available", title: "Verfügbar", hint: "nicht freigegeben – Haken setzen, dann farmt das Modul", open: true },
+  { key: "blocked", title: "Gesperrt / braucht dich", hint: "Vorstufe fehlt oder nicht automatisch machbar", open: true },
+  { key: "subs", title: "Nur mit Sub", hint: "Rest der Kampagne verlangt neue oder verschenkte Subs", open: false },
+  { key: "done", title: "Fertig", hint: "", open: false },
+  { key: "upcoming", title: "Angekündigt", hint: "", open: false },
+  { key: "items", title: "Spielgegenstände", hint: "brauchen ein verknüpftes Spielkonto, werden nicht gefarmt", open: false },
 ];
 
-const DE: Record<string, string> = {
-  pichu: "Pichu", pikachu: "Pikachu", bulbasaur: "Bisasam", ivysaur: "Bisaknosp", venusaur: "Bisaflor",
-  charmander: "Glumanda", charmeleon: "Glutexo", charizard: "Glurak", squirtle: "Shiggy",
-  wartortle: "Schillok", blastoise: "Turtok", gastly: "Nebulak", haunter: "Alpollo", gengar: "Gengar",
+const WHY: Record<string, string> = {
+  hand: "von Hand", spiel: "Spiel-Dauerfreigabe", begonnen: "schon begonnen", auto: "automatisch",
 };
 
 function fmtTime(iso: string | null | undefined) {
@@ -28,241 +42,287 @@ function fmtTime(iso: string | null | undefined) {
 function fmtIn(iso: string | null | undefined, now: number) {
   if (!iso) return "";
   const diff = Math.max(0, (new Date(iso).getTime() - now) / 1000);
-  const h = Math.floor(diff / 3600);
+  const d = Math.floor(diff / 86400);
+  const h = Math.floor((diff % 86400) / 3600);
   const m = Math.floor((diff % 3600) / 60);
+  if (d > 0) return `in ${d} T ${h} h`;
   return h > 0 ? `in ${h} h ${m} min` : `in ${m} min`;
 }
 
-function laneState(l: QuestLane, watching: boolean, now: number) {
-  if (l.done) return { label: "freigeschaltet", tone: "text-emerald-400", icon: "✅" };
-  if (!l.enabled) return { label: "abgeschaltet", tone: "text-zinc-500", icon: "⏹" };
-  if (!l.preconditions_met) return { label: "noch gesperrt", tone: "text-zinc-500", icon: "🔒" };
-  if (l.blocked_until) return { label: `pausiert ${fmtIn(l.blocked_until, now)}`, tone: "text-amber-400", icon: "⏸" };
-  if (watching) return { label: "läuft gerade", tone: "text-sky-400", icon: "👀" };
-  if (l.day_complete) return { label: `heute voll · weiter ${fmtIn(l.ready_at, now)}`, tone: "text-amber-300", icon: "🌙" };
-  if (l.selected) return { label: "ausgewählt", tone: "text-sky-300", icon: "🎯" };
-  if (l.seed) return { label: "noch nicht begonnen", tone: "text-zinc-400", icon: "🆕" };
-  return { label: "wartet", tone: "text-zinc-400", icon: "·" };
+function groupStatus(g: QuestGroup, now: number): { label: string; tone: string; icon: string } {
+  const p = g.progress;
+  switch (g.state) {
+    case "done": return { label: "im Besitz", tone: "text-emerald-400", icon: "✅" };
+    case "running": return { label: "läuft gerade", tone: "text-sky-400", icon: "👀" };
+    case "waiting":
+      if (p?.blocked_until) return { label: `pausiert, weiter ${fmtIn(p.blocked_until, now)}`, tone: "text-amber-400", icon: "⏸" };
+      return { label: `heute voll, weiter ${fmtIn(p?.ready_at, now)}`, tone: "text-amber-300", icon: "🌙" };
+    case "ready":
+      if (p?.selected) return { label: "ausgewählt", tone: "text-sky-300", icon: "🎯" };
+      if (!g.checked) return { label: "Stand wird geprüft", tone: "text-zinc-400", icon: "…" };
+      return { label: "bereit", tone: "text-zinc-300", icon: "▶" };
+    case "locked": return { label: "gesperrt", tone: "text-zinc-500", icon: "🔒" };
+    case "sub": return { label: "nur mit Sub", tone: "text-zinc-500", icon: "💳" };
+    case "item": return { label: "Spielkonto nötig", tone: "text-zinc-500", icon: "🎮" };
+    default: return { label: "nicht automatisch", tone: "text-zinc-500", icon: "✋" };
+  }
 }
 
-function groupSummary(c: QuestCampaign) {
-  if (c.groups.length === 0) return "";
-  const parts = c.groups.slice(0, 3).map((g) =>
-    g.repeat > 1 ? `${g.name}: ${g.minutes} min an ${g.repeat} Tagen` : `${g.name}: ${g.minutes} min`
-  );
-  if (c.groups.length > 3) parts.push(`+${c.groups.length - 3} weitere`);
-  return parts.join(" · ");
+// Warum eine Gruppe nicht läuft – im Klartext, mit Herkunft der fehlenden Vorstufe.
+function lockReason(g: QuestGroup): string | null {
+  if (g.state === "sub") return `Verlangt ${g.requirement}. Das Modul kauft nie Subs.`;
+  if (g.state === "item") return "Spielgegenstand: braucht ein verknüpftes Spielkonto, wird nicht gefarmt.";
+  if (g.state === "manual") {
+    return g.kind === "watch"
+      ? "Kann das Modul nicht selbst beginnen (Auswahl oder Vorbedingung bei Twitch nötig)."
+      : `Bedingung „${g.requirement}“ lässt sich nicht automatisch erfüllen.`;
+  }
+  if (g.state !== "locked") return null;
+  if (g.prereq && !g.prereq.owned) {
+    const src = g.prereq.sources.filter((s) => s.kind !== "watch" || !g.prereq!.sources.some((o) => o.kind === "sub" && o.group === s.group));
+    const from = (src.length ? src : g.prereq.sources).map((s) => `${s.group} (${s.requirement})`);
+    return `Braucht zuerst ${g.prereq.name}.` + (from.length ? ` Herkunft: ${from.join(" oder ")}.` : " Derzeit nicht mehr verdienbar.");
+  }
+  if (g.absent) return "Twitch bietet diese Belohnung dem Account gerade nicht an (Vorstufe, Region oder Kontingent).";
+  return "Vorbedingung bei Twitch nicht erfüllt.";
 }
 
-// Alle Kampagnen, die das Modul farmen kann: Schalter je Kampagne, Dauerfreigabe je Spiel.
-function CampaignList({
-  campaigns, onToggle, onAuto,
+function TypeChip({ t }: { t: QuestRewardType }) {
+  return <span className={cn("rounded px-1.5 py-0.5 text-[11px]", TYPE_TONE[t])}>{TYPE_LABEL[t]}</span>;
+}
+
+function GroupRow({
+  g, owned, now, onSelect,
 }: {
-  campaigns: QuestCampaign[];
-  onToggle: (c: QuestCampaign, enabled: boolean) => void;
-  onAuto: (c: QuestCampaign, enabled: boolean) => void;
+  g: QuestGroup; owned: Set<string>; now: number; onSelect: (lane: string) => void;
 }) {
-  const fresh = campaigns.filter((c) => c.state === "new" && !c.complete && c.startable).length;
-  return (
-    <Card>
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-        <div className="font-medium">Kampagnen</div>
-        {fresh > 0 && <div className="text-xs text-amber-300">{fresh} neu – wartet auf deine Freigabe</div>}
-      </div>
-      <p className="mb-3 text-xs text-zinc-500">
-        Twitch-Kampagnen mit Abzeichen oder Emotes fürs Zuschauen. Neue Kampagnen startet das Modul erst nach deiner
-        Freigabe. Spielgegenstände und Sub-Belohnungen stehen hier nicht.
-      </p>
-      <div className="divide-y divide-zinc-800">
-        {campaigns.map((c) => {
-          const thumb = c.groups.find((g) => g.thumbnail)?.thumbnail || c.image;
-          const where = c.game || c.brand || c.groups[0]?.categories.join(", ") || "";
-          return (
-            <div key={c.id} className="flex flex-wrap items-center gap-3 py-3">
-              {thumb ? (
-                <img src={thumb} alt="" className="h-10 w-10 shrink-0 rounded-lg object-contain" loading="lazy" />
-              ) : (
-                <div className="h-10 w-10 shrink-0 rounded-lg bg-zinc-800" />
-              )}
-              <div className="min-w-0 flex-1 basis-48">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{c.name}</span>
-                  {c.complete && <span className="rounded bg-emerald-500/15 px-1.5 text-[11px] text-emerald-300">alle Abzeichen im Besitz</span>}
-                  {c.state === "new" && !c.complete && c.startable && <span className="rounded bg-amber-500/15 px-1.5 text-[11px] text-amber-300">neu</span>}
-                  {c.upcoming && <span className="rounded bg-zinc-800 px-1.5 text-[11px] text-zinc-400">startet {fmtTime(c.start)}</span>}
-                  {c.state === "on" && !c.in_inventory && !c.upcoming && !c.complete && (
-                    <span className="rounded bg-sky-500/15 px-1.5 text-[11px] text-sky-300">wird begonnen</span>
-                  )}
-                </div>
-                <div className="text-xs text-zinc-400">
-                  {where && `${where} · `}endet {fmtTime(c.end)}
-                </div>
-                {c.groups.length > 0 && <div className="text-xs text-zinc-500">{groupSummary(c)}</div>}
-                {!c.startable && !c.in_inventory && (
-                  <div className="text-xs text-amber-300">
-                    Kann das Modul nicht selbst beginnen. Einmal bei Twitch von Hand starten, danach übernimmt es.
-                  </div>
-                )}
-              </div>
-              <div className="flex shrink-0 flex-col items-start gap-1 text-sm">
-                <label className={cn("flex min-h-6 items-center gap-2", (c.complete || (!c.startable && !c.in_inventory)) && "invisible")}>
-                  <input type="checkbox" checked={c.state === "on"} onChange={(e) => onToggle(c, e.target.checked)} />
-                  farmen
-                </label>
-                {c.auto_key && c.startable && (
-                  <label className="flex min-h-6 items-center gap-2 text-xs text-zinc-400">
-                    <input type="checkbox" checked={c.auto} onChange={(e) => onAuto(c, e.target.checked)} />
-                    {c.auto_label} immer
-                  </label>
-                )}
-              </div>
-            </div>
-          );
-        })}
-        {campaigns.length === 0 && <div className="py-3 text-sm text-zinc-400">Kampagnenliste wird geladen…</div>}
-      </div>
-    </Card>
-  );
-}
-
-// Kampagne ohne Lane-Auswahl (z. B. GTA VI: 60 min pro Tag, jede volle Stunde ein Ketten-Badge).
-function CampaignCard({
-  lanes, ownedSets, watchGroup, now,
-}: {
-  lanes: QuestLane[]; ownedSets: Set<string>; watchGroup: string | undefined; now: number;
-}) {
-  const first = lanes[0];
-  return (
-    <Card>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="font-medium">{first.campaign_name}</div>
-        <div className="text-xs text-zinc-500">
-          {first.category_names.join(", ")} · endet {fmtTime(first.campaign_end)}
-        </div>
-      </div>
-      <div className="space-y-4">
-        {lanes.map((l) => {
-          const watching = watchGroup === l.group_id;
-          const st = laneState(l, watching, now);
-          const pct = Math.min(100, Math.round((l.minutes / Math.max(1, l.required_minutes)) * 100));
-          const ownedInPool = l.pool.filter((p) => ownedSets.has(p.badge_set)).length;
-          return (
-            <div key={l.group_id} className={cn("rounded-xl border p-3", watching ? "border-sky-500/60 bg-sky-500/5" : "border-zinc-800 bg-zinc-950/40")}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-medium">{l.name}</div>
-                <div className={cn("text-xs", st.tone)}>{st.icon} {st.label}</div>
-              </div>
-              {l.preconditions_met && !l.done && (
-                <>
-                  <div className="mt-2 flex items-center gap-1" title={`Tage: ${l.grants}/${l.repeat_times}`}>
-                    {Array.from({ length: l.repeat_times }).map((_, i) => (
-                      <span
-                        key={i}
-                        className={cn(
-                          "h-2.5 w-2.5 rounded-full",
-                          i < l.grants ? "bg-emerald-400" : i === l.grants && l.minutes > 0 ? "bg-sky-400" : "bg-zinc-700"
-                        )}
-                      />
-                    ))}
-                    <span className="ml-2 text-[11px] text-zinc-400">
-                      Tag {Math.min(l.grants + 1, l.repeat_times)}/{l.repeat_times} · {l.minutes}/{l.required_minutes} min
-                    </span>
-                  </div>
-                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded bg-zinc-800">
-                    <div className="h-full bg-sky-500" style={{ width: `${pct}%` }} />
-                  </div>
-                </>
-              )}
-              {l.pool.length > 0 && (
-                <div className="mt-3">
-                  <div className="mb-1 text-[11px] text-zinc-500">{ownedInPool}/{l.pool.length} Badges im Besitz</div>
-                  <div className="flex flex-wrap gap-2">
-                    {l.pool.map((p) => (
-                      <div key={p.badge_set || p.name} className="flex w-20 flex-col items-center text-center">
-                        <img
-                          src={p.thumbnail}
-                          alt={p.name}
-                          className={cn("h-12 w-12 rounded-lg object-contain", !ownedSets.has(p.badge_set) && "opacity-40 grayscale")}
-                          loading="lazy"
-                        />
-                        <div className="mt-1 text-[11px] leading-tight text-zinc-400">{p.name}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </Card>
-  );
-}
-
-function Stage({
-  setId, image, lane, owned, watching, now, onSelect,
-}: {
-  setId: string; image: string | undefined; lane: QuestLane | undefined; owned: boolean;
-  watching: boolean; now: number; onSelect: (lane: string) => void;
-}) {
-  const name = DE[setId] ?? setId;
-  const st = lane ? laneState(lane, watching, now) : owned
-    ? { label: "im Besitz", tone: "text-emerald-400", icon: "✅" }
-    : { label: "nicht verfügbar", tone: "text-zinc-600", icon: "–" };
-  const active = lane && !lane.done && (lane.selected || watching);
-  const minutesPct = lane ? Math.min(100, Math.round((lane.minutes / Math.max(1, lane.required_minutes)) * 100)) : 0;
+  const st = groupStatus(g, now);
+  const reason = lockReason(g);
+  const p = g.progress;
+  const showProgress = g.kind === "watch" && g.state !== "done" && g.state !== "locked" && g.state !== "item" && g.minutes > 0;
+  const pct = Math.min(100, Math.round((g.watched / Math.max(1, g.minutes)) * 100));
+  const rewards = g.rewards.flatMap((r) => (r.pool.length ? r.pool.map((x) => ({ ...x, type: "badge" as QuestRewardType })) : [r]));
+  const cats = g.categories.join(", ") + (g.category_count > g.categories.length ? ` +${g.category_count - g.categories.length}` : "");
   return (
     <div
       className={cn(
-        "flex w-44 shrink-0 flex-col items-center rounded-xl border p-3 text-center",
-        active ? "border-sky-500/60 bg-sky-500/5" : "border-zinc-800 bg-zinc-950/40",
-        !owned && !lane && "opacity-40"
+        "rounded-xl border p-3",
+        g.state === "running" ? "border-sky-500/60 bg-sky-500/5" : "border-zinc-800 bg-zinc-950/40",
+        (g.state === "locked" || g.state === "sub" || g.state === "item" || g.state === "manual") && "opacity-80"
       )}
     >
-      <div className="relative h-20 w-20">
-        {image ? (
-          <img
-            src={image}
-            alt={name}
-            className={cn("h-20 w-20 rounded-lg object-contain", !owned && !lane?.done && "grayscale")}
-            loading="lazy"
-          />
-        ) : (
-          <div className="flex h-20 w-20 items-center justify-center rounded-lg bg-zinc-800 text-3xl">❔</div>
-        )}
-        {watching && <span className="absolute -right-1 -top-1 h-3 w-3 animate-pulse rounded-full bg-sky-400" />}
-      </div>
-      <div className="mt-2 font-medium">{name}</div>
-      <div className={cn("text-xs", st.tone)}>
-        {st.icon} {st.label}
-      </div>
-      {lane && !lane.done && (
-        <>
-          <div className="mt-2 flex gap-1" title={`Tage: ${lane.grants}/${lane.repeat_times}`}>
-            {Array.from({ length: lane.repeat_times }).map((_, i) => (
-              <span
+      <div className="flex flex-wrap items-start gap-3">
+        <div className="flex shrink-0 gap-1.5">
+          {rewards.slice(0, 4).map((r, i) => {
+            const have = g.state === "done" || (!!r.badge_set && owned.has(r.badge_set));
+            return r.thumbnail ? (
+              <img
                 key={i}
-                className={cn(
-                  "h-2.5 w-2.5 rounded-full",
-                  i < lane.grants ? "bg-emerald-400" : i === lane.grants && lane.minutes > 0 ? "bg-sky-400" : "bg-zinc-700"
-                )}
+                src={r.thumbnail}
+                alt={r.name}
+                title={r.name}
+                loading="lazy"
+                className={cn("h-11 w-11 rounded-lg object-contain", !have && "opacity-60 grayscale")}
               />
-            ))}
+            ) : (
+              <div key={i} className="h-11 w-11 rounded-lg bg-zinc-800" />
+            );
+          })}
+        </div>
+        <div className="min-w-0 flex-1 basis-56">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium">{g.name_de || g.name}</span>
+            {g.types.map((t) => <TypeChip key={t} t={t} />)}
+            {g.rewards.some((r) => r.pool.length > 0) && (
+              <span className="text-[11px] text-zinc-400">
+                enthält: {g.rewards.flatMap((r) => r.pool.map((x) => x.name)).join(", ")}
+              </span>
+            )}
           </div>
-          <div className="mt-1 text-[11px] text-zinc-400">
-            Tag {Math.min(lane.grants + 1, lane.repeat_times)}/{lane.repeat_times} · {lane.minutes}/{lane.required_minutes} min
+          <div className="text-xs text-zinc-400">
+            {g.requirement}
+            {cats && ` · ${cats}`}
+            {g.needs_selection && " · Auswahl im Drops-Panel nötig (macht das Modul)"}
+            {g.channel_bound && " · nur bestimmte Kanäle"}
           </div>
-          <div className="mt-1 h-1.5 w-full overflow-hidden rounded bg-zinc-800">
-            <div className="h-full bg-sky-500" style={{ width: `${minutesPct}%` }} />
+          {reason && <div className="mt-1 text-xs text-amber-300/90">{reason}</div>}
+          {showProgress && (
+            <div className="mt-2">
+              <div className="flex items-center gap-1">
+                {g.repeat > 1 &&
+                  Array.from({ length: g.repeat }).map((_, i) => (
+                    <span
+                      key={i}
+                      className={cn(
+                        "h-2.5 w-2.5 rounded-full",
+                        i < g.grants ? "bg-emerald-400" : i === g.grants && g.watched > 0 ? "bg-sky-400" : "bg-zinc-700"
+                      )}
+                    />
+                  ))}
+                <span className={cn("text-[11px] text-zinc-400", g.repeat > 1 && "ml-2")}>
+                  {g.repeat > 1 && `Tag ${Math.min(g.grants + 1, g.repeat)}/${g.repeat} · `}
+                  {g.watched}/{g.minutes} min
+                </span>
+              </div>
+              <div className="mt-1 h-1.5 w-full overflow-hidden rounded bg-zinc-800">
+                <div className="h-full bg-sky-500" style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="flex shrink-0 flex-col items-end gap-1">
+          <div className={cn("text-xs", st.tone)}>
+            {st.icon} {st.label}
           </div>
-          {!lane.selected && lane.preconditions_met && (
-            <Button className="mt-2 h-7 px-2 text-xs" onClick={() => onSelect(lane.lane)}>
-              Auswählen
+          {p && g.needs_selection && !p.selected && !p.done && g.state === "ready" && p.lane && (
+            <Button size="sm" variant="outline" onClick={() => onSelect(p.lane)}>
+              Jetzt auswählen
             </Button>
           )}
-        </>
-      )}
+        </div>
+      </div>
     </div>
+  );
+}
+
+function CampaignCard({
+  c, groups, hidden, owned, now, onToggle, onAuto, onSelect,
+}: {
+  c: QuestCampaign; groups: QuestGroup[]; hidden: number; owned: Set<string>; now: number;
+  onToggle: (c: QuestCampaign, enabled: boolean) => void;
+  onAuto: (c: QuestCampaign, enabled: boolean) => void;
+  onSelect: (lane: string) => void;
+}) {
+  const [more, setMore] = useState(false);
+  const where = c.game || c.brand || "Twitch";
+  const farmable = c.groups.some((g) => g.state === "ready" || g.state === "waiting" || g.state === "running");
+  return (
+    <Card>
+      <div className="mb-3 flex flex-wrap items-start gap-3">
+        {c.image ? (
+          <img src={c.image} alt="" className="h-12 w-12 shrink-0 rounded-lg object-cover" loading="lazy" />
+        ) : (
+          <div className="h-12 w-12 shrink-0 rounded-lg bg-zinc-800" />
+        )}
+        <div className="min-w-0 flex-1 basis-56">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">{c.name}</span>
+            {c.state === "on" && c.why && farmable && (
+              <span className="rounded bg-sky-500/15 px-1.5 text-[11px] text-sky-300">wird gefarmt · {WHY[c.why]}</span>
+            )}
+            {c.state === "off" && <span className="rounded bg-zinc-800 px-1.5 text-[11px] text-zinc-400">abgeschaltet</span>}
+          </div>
+          <div className="text-xs text-zinc-400">
+            {where} · {c.upcoming ? `startet ${fmtTime(c.start)} · ` : ""}endet {fmtTime(c.end)} ({fmtIn(c.end, now)})
+          </div>
+          {(c.description || c.details_url) && (
+            <div className="mt-1 text-xs text-zinc-500">
+              {c.description && (
+                <span className={cn(!more && "line-clamp-1")}>{c.description} </span>
+              )}
+              {c.description.length > 90 && (
+                <button className="text-zinc-300 underline" onClick={() => setMore(!more)}>
+                  {more ? "weniger" : "Bedingungen von Twitch lesen"}
+                </button>
+              )}
+              {c.details_url && (
+                <a className="ml-2 text-zinc-300 underline" href={c.details_url} target="_blank" rel="noreferrer">
+                  Details
+                </a>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="flex shrink-0 flex-col items-start gap-1 text-sm">
+          {farmable && (
+            <label className="flex min-h-6 items-center gap-2">
+              <input type="checkbox" checked={c.state === "on"} onChange={(e) => onToggle(c, e.target.checked)} />
+              farmen
+            </label>
+          )}
+          {c.auto_key && c.startable && (
+            <label className="flex min-h-6 items-center gap-2 text-xs text-zinc-400">
+              <input type="checkbox" checked={c.auto} onChange={(e) => onAuto(c, e.target.checked)} />
+              {c.auto_label} immer
+            </label>
+          )}
+        </div>
+      </div>
+      <div className="space-y-2">
+        {groups.map((g) => (
+          <GroupRow key={g.id} g={g} owned={owned} now={now} onSelect={onSelect} />
+        ))}
+        {hidden > 0 && <div className="text-xs text-zinc-500">{hidden} weitere Belohnungen durch den Filter ausgeblendet</div>}
+      </div>
+    </Card>
+  );
+}
+
+// Vorstufe vor Entwicklung, damit eine Linie in Reihenfolge steht (Pliprin vor Impoleon).
+function sortGroups(groups: QuestGroup[]): QuestGroup[] {
+  const bySet = new Map<string, QuestGroup>();
+  for (const g of groups) for (const r of g.rewards) if (r.badge_set) bySet.set(r.badge_set, g);
+  const depth = (g: QuestGroup, n = 0): number => {
+    const prev = g.prereq ? bySet.get(g.prereq.set) : undefined;
+    return prev && n < 5 ? depth(prev, n + 1) + 1 : 0;
+  };
+  const root = (g: QuestGroup, n = 0): string => {
+    const prev = g.prereq ? bySet.get(g.prereq.set) : undefined;
+    return prev && n < 5 ? root(prev, n + 1) : g.prereq?.set || g.name;
+  };
+  // Linien bleiben an der Stelle ihres ersten Mitglieds, darin nach Stufe.
+  const first = new Map<string, number>();
+  const rows = groups.map((g, i) => {
+    const k = g.lane || root(g);
+    if (!first.has(k)) first.set(k, i);
+    return { g, i, k, d: depth(g) };
+  });
+  return rows
+    .sort((a, b) => first.get(a.k)! - first.get(b.k)! || a.d - b.d || a.i - b.i)
+    .map((x) => x.g);
+}
+
+const TIER_LABEL: Record<string, string> = { UNCOMMON: "Ungewöhnlich", RARE: "Selten", EPIC: "Episch", DIVINE: "Göttlich" };
+const TIER_RING: Record<string, string> = {
+  UNCOMMON: "ring-emerald-500/50", RARE: "ring-sky-500/60", EPIC: "ring-violet-500/60", DIVINE: "ring-amber-400/70",
+};
+
+// Legendäre Emotes: eigene Twitch-Funktion (keine Kampagne). Kisten gibt es für eine
+// 5-Tage-Watch-Streak (einmal je 30 Tage) und für Subs; geöffnet wird von Hand.
+function EmoteCard({ emotes, onOpen, busy }: { emotes: NonNullable<QuestStatus["emotes"]>; onOpen: () => void; busy: boolean }) {
+  const chests = emotes.chests.free + emotes.chests.paid + emotes.chests.ftue;
+  const have = emotes.pool.filter((e) => e.owned).length;
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="font-medium">Legendäre Emotes</div>
+          <div className="text-xs text-zinc-400">
+            {have}/{emotes.pool.length} gesammelt · {chests} ungeöffnete Kiste{chests === 1 ? "" : "n"}
+            {chests > 0 && ` (${emotes.chests.paid + emotes.chests.ftue} Premium, ${emotes.chests.free} normal)`}
+          </div>
+          <div className="text-xs text-zinc-500">
+            Eine Kiste gibt es für eine 5-Tage-Watch-Streak (einmal je 30 Tage) auf Kanälen, die mitmachen; Premium-Kisten für Subs.
+          </div>
+        </div>
+        <Button size="sm" disabled={chests === 0 || busy} onClick={onOpen}>
+          {busy ? "öffnet…" : chests > 0 ? `${chests} Kiste${chests === 1 ? "" : "n"} öffnen` : "keine Kiste"}
+        </Button>
+      </div>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {emotes.pool.map((e) => (
+          <div key={e.token} className="flex w-[4.75rem] flex-col items-center text-center" title={`${e.token} · ${TIER_LABEL[e.tier] ?? e.tier}`}>
+            <img
+              src={e.image}
+              alt={e.token}
+              loading="lazy"
+              className={cn("h-10 w-10 rounded-lg object-contain ring-1", TIER_RING[e.tier] ?? "ring-zinc-700", !e.owned && "opacity-35 grayscale")}
+            />
+            <div className="mt-1 text-[10px] leading-tight text-zinc-500">{TIER_LABEL[e.tier] ?? e.tier}</div>
+          </div>
+        ))}
+      </div>
+    </Card>
   );
 }
 
@@ -271,13 +331,25 @@ export default function Quests() {
   const [cfg, setCfg] = useState<QuestConfig | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [types, setTypes] = useState<Set<QuestRewardType>>(() => new Set(["badge", "emote", "chest"]));
+  const [kinds, setKinds] = useState<Set<string>>(() => new Set(["watch", "sub"]));
+  const [search, setSearch] = useState("");
+  const [open, setOpen] = useState<Record<string, boolean>>(() => Object.fromEntries(SECTIONS.map((s) => [s.key, s.open])));
 
+  const wantItems = types.has("item");
   const { data: loaded } = useQuery({ queryKey: ["quest-config"], queryFn: api.getQuestConfig });
   const { data: status } = useQuery<QuestStatus>({
     queryKey: ["quest-status"],
     queryFn: api.getQuestStatus,
     refetchInterval: 5000,
+  });
+  const { data: campaigns } = useQuery<QuestCampaign[]>({
+    queryKey: ["quest-campaigns", wantItems],
+    queryFn: () => api.getQuestCampaigns(wantItems),
+    refetchInterval: wantItems ? 60000 : 15000,
+    placeholderData: (prev) => prev,
   });
 
   useEffect(() => {
@@ -288,9 +360,49 @@ export default function Quests() {
     if (loaded && !cfg) setCfg(loaded);
   }, [loaded, cfg]);
 
+  const owned = useMemo(() => new Set((status?.badges ?? []).map((b) => b.set_id)), [status?.badges]);
+
+  const sections = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const out = new Map<Bucket, { c: QuestCampaign; groups: QuestGroup[]; hidden: number }[]>();
+    for (const c of campaigns ?? []) {
+      const kindOf = (g: QuestGroup) => (g.kind === "watch" || g.kind === "sub" ? g.kind : "other");
+      const match = c.groups.filter(
+        (g) => g.types.some((t) => types.has(t)) && (kinds.has(kindOf(g)) || (kindOf(g) === "other" && kinds.size === 2))
+      );
+      if (match.length === 0) continue;
+      if (q) {
+        const hay = [c.name, c.game, c.brand, ...c.groups.flatMap((g) => [g.name, g.name_de, ...g.rewards.flatMap((r) => [r.name, ...r.pool.map((p) => p.name)])])]
+          .join(" ").toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      out.set(c.bucket, [...(out.get(c.bucket) ?? []), { c, groups: sortGroups(match), hidden: c.groups.length - match.length }]);
+    }
+    return out;
+  }, [campaigns, types, kinds, search]);
+
   if (!cfg) return <div className="text-zinc-400">Lädt…</div>;
 
   const set = <K extends keyof QuestConfig>(k: K, v: QuestConfig[K]) => setCfg({ ...cfg, [k]: v });
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ["quest-status"] });
+    qc.invalidateQueries({ queryKey: ["quest-campaigns"] });
+  };
+
+  // Schalter wirken sofort (ohne „Speichern“), bei Fehler zurück auf den alten Stand.
+  const patch = async (body: Partial<QuestConfig>, ok: string) => {
+    const prev = cfg;
+    setCfg({ ...cfg, ...body });
+    try {
+      const saved = await api.putQuestConfig(body);
+      setCfg((cur) => ({ ...(cur ?? saved), ...Object.fromEntries(Object.keys(body).map((k) => [k, saved[k as keyof QuestConfig]])) }) as QuestConfig);
+      refreshAll();
+      setMsg(ok);
+    } catch (e) {
+      setCfg(prev);
+      setMsg(`❌ ${(e as Error).message}`);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -311,72 +423,57 @@ export default function Quests() {
     }
   };
 
-  const toggleEnabled = async (enabled: boolean) => {
-    const prev = cfg;
-    setCfg({ ...cfg, enabled });
+  const act = async (fn: () => Promise<unknown>, ok: string) => {
     try {
-      const saved = await api.putQuestConfig({ enabled });
-      setCfg(saved);
-      qc.invalidateQueries({ queryKey: ["quest-status"] });
-      setMsg(enabled ? "✅ Quests aktiviert" : "🛑 Quests deaktiviert");
-    } catch (e) {
-      setCfg(prev);
-      setMsg(`❌ ${(e as Error).message}`);
-    }
-  };
-
-  const select = async (lane: string) => {
-    try {
-      await api.questSelect(lane);
-      setMsg("✅ Lane gewechselt");
-      qc.invalidateQueries({ queryKey: ["quest-status"] });
+      await fn();
+      setMsg(ok);
+      refreshAll();
     } catch (e) {
       setMsg(`❌ ${(e as Error).message}`);
     }
   };
+  const select = (lane: string) => act(() => api.questSelect(lane), "✅ Lane gewechselt");
+  const toggleCampaign = (c: QuestCampaign, enabled: boolean) =>
+    act(() => api.questCampaign(c.id, enabled), enabled ? `✅ ${c.name} wird gefarmt` : `🛑 ${c.name} abgeschaltet`);
+  const toggleAuto = (c: QuestCampaign, enabled: boolean) =>
+    act(
+      () => api.questAuto(c.auto_key, enabled),
+      enabled ? `✅ ${c.auto_label}: künftige Kampagnen ohne Rückfrage` : `🛑 ${c.auto_label}: Dauerfreigabe entfernt`
+    );
 
-  const toggleCampaign = async (c: QuestCampaign, enabled: boolean) => {
-    try {
-      await api.questCampaign(c.id, enabled);
-      setMsg(enabled ? `✅ ${c.name} wird gefarmt` : `🛑 ${c.name} abgeschaltet`);
-      qc.invalidateQueries({ queryKey: ["quest-status"] });
-    } catch (e) {
-      setMsg(`❌ ${(e as Error).message}`);
-    }
+  const openChests = async () => {
+    setOpening(true);
+    await act(() => api.questOpenChests(), "✅ Kisten geöffnet – neue Emotes stehen in der Sammlung");
+    setOpening(false);
   };
 
-  const toggleAuto = async (c: QuestCampaign, enabled: boolean) => {
-    try {
-      await api.questAuto(c.auto_key, enabled);
-      setMsg(enabled ? `✅ ${c.auto_label}: künftige Kampagnen ohne Rückfrage` : `🛑 ${c.auto_label}: wieder mit Freigabe`);
-      qc.invalidateQueries({ queryKey: ["quest-status"] });
-    } catch (e) {
-      setMsg(`❌ ${(e as Error).message}`);
-    }
+  const toggleIn = <T,>(s: Set<T>, v: T) => {
+    const n = new Set(s);
+    if (n.has(v)) n.delete(v);
+    else n.add(v);
+    return n;
   };
 
   const lanes = status?.lanes ?? [];
-  const badges = status?.badges ?? [];
-  const badgeBySet = new Map(badges.map((b) => [b.set_id, b]));
-  const laneBySet = new Map(lanes.map((l) => [l.badge_set || l.name.toLowerCase(), l]));
   const watch = status?.watch ?? null;
   const d = status?.decision ?? null;
-  const ownedSets = new Set(badges.map((b) => b.set_id));
-  const campaigns = new Map<string, QuestLane[]>();
-  for (const l of lanes.filter((x) => x.trackless)) {
-    campaigns.set(l.campaign_id, [...(campaigns.get(l.campaign_id) ?? []), l]);
-  }
-  const openLanes = lanes.filter((l) => !l.done && l.preconditions_met && l.enabled);
-  const doneLanes = lanes.filter((l) => l.done);
+  const openLanes = lanes.filter((l) => !l.done && l.preconditions_met && l.enabled && !l.locked);
+  const lockedLanes = lanes.filter((l) => l.locked && !l.done);
 
   let headline = "Modul aus";
   if (cfg.enabled) {
     if (watch) headline = `👀 schaut ${watch.channel} (${watch.game ?? "?"}) für ${watch.lane_name_de} · ${watch.minutes_logged ?? watch.beacons} min gemeldet · ${Math.round((watch.bytes_kb ?? 0) / 1024)} MB`;
     else if (d?.action === "idle") headline = `🌙 Pause – für heute alles voll, weiter ${fmtIn(d.resume_at, now)} (${fmtTime(d.resume_at)})`;
-    else if (d?.action === "done") headline = "🏁 Alles freigeschaltet – nichts mehr zu tun";
-    else if (d?.action === "watch") headline = "🔎 suche Live-Kanal in einer zählenden Kategorie…";
+    else if (d?.action === "done") headline = "🏁 Nichts offen – alles Erreichbare ist freigeschaltet";
+    else if (d?.action === "watch") headline = "🔎 prüft den Stand und sucht einen Live-Kanal in einer zählenden Kategorie…";
     else headline = "⏳ lade Fortschritt…";
   }
+
+  const chip = (active: boolean) =>
+    cn(
+      "rounded-full border px-3 py-1 text-xs transition-colors",
+      active ? "border-brand bg-brand/20 text-white" : "border-zinc-700 text-zinc-400 hover:bg-zinc-800"
+    );
 
   return (
     <div className="space-y-6">
@@ -384,13 +481,17 @@ export default function Quests() {
         <div>
           <h1 className="text-xl font-semibold">Badges</h1>
           <p className="text-sm text-zinc-400">
-            Twitch-Kampagnen mit Abzeichen fürs Zuschauen (z. B. GTA VI, Pokémon). Das Modul schaut für den Account einen
-            passenden Live-Kanal, nimmt die Kampagne mit der frühesten Frist zuerst und pausiert, wenn für heute alles
-            voll ist. Neue Kampagnen findet es selbst und wartet auf deine Freigabe.
+            Alle Twitch-Kampagnen mit Belohnungen: was es gibt, was sie verlangen und was davon das Modul für den Account
+            farmt. Es schaut einen passenden Live-Kanal, nimmt die früheste Frist zuerst und prüft vorher bei Twitch, ob
+            der Account die Belohnung überhaupt verdienen kann.
           </p>
         </div>
         <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={cfg.enabled} onChange={(e) => toggleEnabled(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={cfg.enabled}
+            onChange={(e) => patch({ enabled: e.target.checked }, e.target.checked ? "✅ Quests aktiviert" : "🛑 Quests deaktiviert")}
+          />
           Modul aktiv
         </label>
       </div>
@@ -400,58 +501,121 @@ export default function Quests() {
           <div className="text-sm">
             <div className="font-medium">{headline}</div>
             <div className="text-xs text-zinc-400">
-              Account {status?.account || cfg.account} · {openLanes.length} offene Stufen · {doneLanes.length} fertig
+              Account {status?.account || cfg.account} · {openLanes.length} offen · {lockedLanes.length} gesperrt
               {status?.last_refresh_age != null && ` · Stand vor ${Math.round(status.last_refresh_age)} s`}
             </div>
             {status?.last_error && <div className="mt-1 text-xs text-rose-400">⚠ {status.last_error}</div>}
           </div>
-          <Button className="h-8 text-xs" onClick={() => api.questRefresh().then(() => qc.invalidateQueries({ queryKey: ["quest-status"] }))}>
+          <Button size="sm" onClick={() => api.questRefresh().then(refreshAll)}>
             Jetzt aktualisieren
           </Button>
         </div>
       </Card>
 
-      {cfg.enabled && (
-        <CampaignList campaigns={status?.campaigns ?? []} onToggle={toggleCampaign} onAuto={toggleAuto} />
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-medium">Neue Kampagnen automatisch farmen</div>
+            <div className="text-xs text-zinc-500">
+              Gilt für Kampagnen, bei denen reines Zuschauen reicht. Von Hand abgeschaltete Kampagnen bleiben aus.
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={cfg.auto_new}
+              onChange={(e) => patch({ auto_new: e.target.checked }, e.target.checked ? "✅ Neue Kampagnen werden automatisch gefarmt" : "🛑 Neue Kampagnen warten auf Freigabe")}
+            />
+            automatisch
+          </label>
+        </div>
+        <div className={cn("mt-3 flex flex-wrap items-center gap-2", !cfg.auto_new && "opacity-50")}>
+          {AUTO_TYPES.map((t) => (
+            <button
+              key={t}
+              className={chip(cfg.auto_types.includes(t))}
+              disabled={!cfg.auto_new}
+              onClick={() =>
+                patch(
+                  { auto_types: cfg.auto_types.includes(t) ? cfg.auto_types.filter((x) => x !== t) : [...cfg.auto_types, t] },
+                  "✅ Auswahl gespeichert"
+                )
+              }
+            >
+              {TYPE_LABEL[t]}
+            </button>
+          ))}
+          <label className="ml-2 flex items-center gap-2 text-xs text-zinc-400">
+            höchstens
+            <Input
+              type="number"
+              className="h-8"
+              style={{ width: "5.5rem" }}
+              value={cfg.auto_max_minutes}
+              disabled={!cfg.auto_new}
+              onChange={(e) => set("auto_max_minutes", Number(e.target.value))}
+              onBlur={() => loaded && cfg.auto_max_minutes !== loaded.auto_max_minutes && patch({ auto_max_minutes: cfg.auto_max_minutes }, "✅ Deckel gespeichert")}
+            />
+            Minuten je Belohnung
+          </label>
+        </div>
+      </Card>
+
+      {status?.emotes && <EmoteCard emotes={status.emotes} onOpen={openChests} busy={opening} />}
+
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-zinc-500">Belohnung</span>
+          {FILTER_TYPES.map((t) => (
+            <button key={t} className={chip(types.has(t))} onClick={() => setTypes(toggleIn(types, t))}>
+              {TYPE_LABEL[t]}
+            </button>
+          ))}
+          <span className="ml-2 text-xs text-zinc-500">Bedingung</span>
+          <button className={chip(kinds.has("watch"))} onClick={() => setKinds(toggleIn(kinds, "watch"))}>Zuschauen</button>
+          <button className={chip(kinds.has("sub"))} onClick={() => setKinds(toggleIn(kinds, "sub"))}>Subs</button>
+          <Input className="h-8" style={{ width: "17rem" }} placeholder="Suche: Kampagne, Spiel, Belohnung" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </div>
+        {msg && <div className="text-sm text-zinc-400">{msg}</div>}
+      </div>
+
+      {!campaigns && cfg.enabled && <Card className="text-sm text-zinc-400">Kampagnenliste wird geladen…</Card>}
+      {campaigns && campaigns.length === 0 && (
+        <Card className="text-sm text-zinc-400">
+          {cfg.enabled ? "Noch keine Kampagnen geladen – die Liste kommt beim nächsten Abruf." : "Modul ist aus – einschalten, damit die Kampagnen geladen werden."}
+        </Card>
       )}
-      {msg && <div className="text-sm text-zinc-400">{msg}</div>}
 
-      {[...campaigns.entries()].map(([id, ls]) => (
-        <CampaignCard key={id} lanes={ls} ownedSets={ownedSets} watchGroup={watch?.group_id} now={now} />
-      ))}
-
-      {LINES.map((line) => {
-        const starterOwned = badgeBySet.has(line.stages[0]);
-        const anyLane = line.stages.some((s) => laneBySet.has(s));
-        if (!starterOwned && !anyLane) return null;
+      {SECTIONS.map((s) => {
+        const list = sections.get(s.key) ?? [];
+        if (list.length === 0) return null;
         return (
-          <Card key={line.key}>
-            <div className="mb-3 flex items-center justify-between">
-              <div className="font-medium">{line.title}</div>
-              <div className="text-xs text-zinc-500">
-                {line.stages.filter((s) => badgeBySet.has(s)).length}/{line.stages.length} Badges
-              </div>
-            </div>
-            <div className="flex items-center gap-2 overflow-x-auto pb-1">
-              {line.stages.map((setId, i) => {
-                const lane = laneBySet.get(setId);
-                const owned = badgeBySet.has(setId) || !!lane?.done;
-                const image = badgeBySet.get(setId)?.image || lane?.thumbnail;
-                const watching = !!watch && !!lane && watch.lane === lane.lane && lane.selected;
-                return (
-                  <div key={setId} className="flex items-center gap-2">
-                    {i > 0 && <span className="text-zinc-600">→</span>}
-                    <Stage setId={setId} image={image} lane={lane} owned={owned} watching={watching} now={now} onSelect={select} />
-                  </div>
-                );
-              })}
-            </div>
-          </Card>
+          <section key={s.key} className="space-y-3">
+            <button className="flex w-full items-baseline gap-2 whitespace-nowrap text-left" onClick={() => setOpen({ ...open, [s.key]: !open[s.key] })}>
+              <span className="text-zinc-500">{open[s.key] ? "▾" : "▸"}</span>
+              <h2 className="text-base font-semibold">{s.title}</h2>
+              <span className="text-sm text-zinc-500">{list.length}</span>
+              {s.hint && <span className="hidden text-xs text-zinc-500 sm:inline">· {s.hint}</span>}
+            </button>
+            {open[s.key] &&
+              list.map(({ c, groups, hidden }) => (
+                <CampaignCard
+                  key={c.id}
+                  c={c}
+                  groups={groups}
+                  hidden={hidden}
+                  owned={owned}
+                  now={now}
+                  onToggle={toggleCampaign}
+                  onAuto={toggleAuto}
+                  onSelect={select}
+                />
+              ))}
+          </section>
         );
       })}
-
-      {lanes.length === 0 && cfg.enabled && (
-        <Card className="text-sm text-zinc-400">Noch kein Fortschritt geladen – Twitch-Inventar wird abgefragt…</Card>
+      {campaigns && campaigns.length > 0 && sections.size === 0 && (
+        <Card className="text-sm text-zinc-400">Kein Treffer für diesen Filter.</Card>
       )}
 
       <Card>
@@ -473,7 +637,7 @@ export default function Quests() {
           </div>
           <label className="text-sm">
             <div className="mb-1 text-zinc-400">Reihenfolge der Pokémon (eine pro Zeile oder Komma; leer = angefangene zuerst)</div>
-            <Textarea rows={4} value={cfg.priority_raw} onChange={(e) => set("priority_raw", e.target.value)} placeholder={"Glurak\nBisaflor\nTurtok\nPikachu"} />
+            <Textarea rows={4} value={cfg.priority_raw} onChange={(e) => set("priority_raw", e.target.value)} placeholder={"Pliprin\nImpoleon"} />
           </label>
           <label className="text-sm">
             <div className="mb-1 text-zinc-400">Kanal-Pool (leer = Tarn-Kanal-Pool); genommen wird der erste Live-Kanal in einer zählenden Kategorie</div>
@@ -482,7 +646,6 @@ export default function Quests() {
         </div>
         <div className="mt-3 flex items-center gap-3">
           <Button onClick={save} disabled={saving}>Speichern</Button>
-          {msg && <span className="text-sm text-zinc-400">{msg}</span>}
         </div>
       </Card>
 

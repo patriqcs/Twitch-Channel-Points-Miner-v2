@@ -43,6 +43,10 @@ MINUTE_INTERVAL = 60.0       # s zwischen zwei minute-watched
 BLOCK_FALLBACK_HOURS = 6.0   # Sperre, wenn kein Fensterende bekannt ist
 DISCOVERY_INTERVAL = 6 * 3600.0  # s zwischen zwei Abfragen der Kampagnenliste
 DISCOVERY_RETRY = 1800.0     # s bis zum nächsten Versuch nach einem Fehler
+PROBE_INTERVAL = 6 * 3600.0  # s, bis der echte Stand einer Kategorie-Gruppe neu geprüft wird
+PROBE_RETRY = 1800.0         # s nach einem Fehlversuch (kein Live-Kanal, GQL-Fehler)
+PROBE_GAP = 20.0             # s Abstand zwischen zwei Routine-Prüfungen
+JUST_CHATTING = "509658"
 
 
 def _now() -> datetime:
@@ -81,6 +85,14 @@ class QuestManager(threading.Thread):
         self.discovered: list = []      # quest.parse_discovery()
         self.next_discovery = 0.0       # monotonic
         self._inventory_ids: set = set()
+        # Echter Stand je Reward-Gruppe aus dem Kanal-Fortschritt (die Liste lügt
+        # bei Vorbedingungen): group_id -> {"locked", "self"}.
+        self._avail: dict = {}
+        self._probe_due: dict = {}      # frozenset(Kategorie-IDs) -> monotonic
+        self._probe_first = None        # diese Kategorie-Gruppe als Nächstes prüfen
+        self._last_probe = 0.0
+        self._owned_sets: "set | None" = None
+        self.emotes: "dict | None" = None   # quest.parse_legendary()
         self._cfg: dict = {}
         self.log: deque = deque(maxlen=60)
         self._last_nochannel_log = 0.0
@@ -173,6 +185,7 @@ class QuestManager(threading.Thread):
         # findet die Liste Neues, wird das Inventar gleich noch einmal geladen.
         if mono >= self.next_discovery:
             self._discover(token, proxies, fp)
+        self._probe(token, proxies, fp)
 
         # --- laufende Sitzung bewerten
         if self.watch:
@@ -235,6 +248,19 @@ class QuestManager(threading.Thread):
             return
 
         lane = d.lane
+        if lane.seed and not lane.checked:
+            # Noch nie begonnen und der echte Stand ist unbekannt: erst prüfen, ob
+            # Twitch die Gruppe für den Account überhaupt führt (sonst 10 Minuten
+            # umsonst geschaut und die Lane gewechselt).
+            key = frozenset(lane.categories)
+            if key not in self._probe_targets():
+                self._avail[lane.group_id] = {"locked": False, "self": None}
+                quest.apply_availability(self.lanes, self._avail)
+            elif self._probe_due.get(key, 0.0) > time.monotonic():
+                self.blocked[lane.key] = now + timedelta(minutes=10)
+            else:
+                self._probe_first = key
+            return
         if d.switch:
             if not self._select_lane(token, proxies, fp, lane):
                 return
@@ -266,7 +292,7 @@ class QuestManager(threading.Thread):
                          inv.get("viewerRewardDropCampaignsInProgress") or []}
         # Freigegebene, aber noch nicht begonnene Kampagnen anstoßen.
         seeds = [c["raw"] for c in self.discovered
-                 if quest.campaign_state(c["id"], c["auto_key"], False, cfg) == "on"]
+                 if quest.campaign_state(c["id"], c["auto_key"], False, cfg, c) == "on"]
         lanes = quest.parse_campaigns(data, now=_now(), extra=extra, seeds=seeds)
         owned = {b.get("set_id") for b in self.badges}
         off = set(cfg.get("campaigns_off") or [])
@@ -281,6 +307,7 @@ class QuestManager(threading.Thread):
             l.enabled = l.campaign_id not in off
             kept.append(l)
         lanes = kept
+        quest.apply_availability(lanes, self._avail)
         self.user_id = str(((data.get("currentUser") or {}).get("id")) or self.user_id)
         tracks = sorted({l.track for l in lanes if l.track})
         selected = {}
@@ -320,17 +347,67 @@ class QuestManager(threading.Thread):
             if fresh or seen - {c["id"] for c in found}:
                 quest.set_list(s, quest.SEEN_KEY, [c["id"] for c in found])
                 s.commit()
-        for c in fresh:
+        # Nur melden, was das Modul farmen kann (die Liste führt auch hunderte
+        # Spielgegenstand-Kampagnen).
+        for c in [c for c in fresh if c["startable"] and not c["upcoming"]]:
             state = quest.campaign_state(c["id"], c["auto_key"],
-                                         c["id"] in self._inventory_ids, self._cfg)
+                                         c["id"] in self._inventory_ids, self._cfg, c)
             hint = {"on": "wird gefarmt", "off": "abgeschaltet",
                     "new": "wartet auf Freigabe im Tab Badges"}[state]
             self._log(f"Neue Kampagne: {c['name']} ({c['game'] or c['brand'] or 'Twitch'}) — {hint}",
                       event=True)
         with self._lock:
             self.discovered = found
+        self._probe_due = {}            # echten Stand neu prüfen
         if fresh:
             self.last_refresh = 0.0
+
+    # ------------------------------------------------------------ echter Stand
+    def _probe_targets(self) -> dict:
+        """Kategorie-Gruppe -> group_ids aller Schau-Gruppen mit Twitch-Belohnung."""
+        out = {}
+        for c in self.discovered:
+            if c["upcoming"]:
+                continue
+            for g in c["groups"]:
+                if (g["kind"] != "watch" or g["types"] == ["item"]
+                        or not g["category_ids"] or g["channel_bound"]):
+                    continue
+                out.setdefault(frozenset(g["category_ids"]), []).append(g["id"])
+        return out
+
+    def _probe(self, token, proxies, fp):
+        """Höchstens eine Kategorie-Gruppe pro Tick: Live-Kanal suchen und dessen
+        Kanal-Fortschritt lesen. Der zeigt, was der Account dort wirklich verdienen
+        kann (gesperrt = `self` fehlt, fertig = CLAIMED, nicht verfügbar = fehlt ganz)."""
+        targets = self._probe_targets()
+        mono = time.monotonic()
+        first, self._probe_first = self._probe_first, None
+        if first in targets and self._probe_due.get(first, 0.0) <= mono:
+            key = first
+        else:
+            key = next((k for k in targets if self._probe_due.get(k, 0.0) <= mono), None)
+        if key is None or (key != first and mono - self._last_probe < PROBE_GAP):
+            return
+        self._last_probe = mono
+        self._probe_due[key] = mono + PROBE_RETRY
+        node = self._directory_node(token, proxies, fp, set(key), limit=2)
+        if not node or not node.get("id"):
+            return
+        try:
+            cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
+                           quest.GQL_CHANNEL_PROGRESS, {"channelID": node["id"]})
+        except Exception as e:  # noqa: BLE001
+            logger.debug("probe %s failed: %s", node.get("login"), e)
+            return
+        info = quest.parse_availability(cp.get("channelDropCampaignsProgress"))
+        with self._lock:
+            self._avail.update(info)
+            for gid in targets[key]:
+                if gid not in info:
+                    self._avail[gid] = {"locked": True, "self": None, "absent": True}
+            quest.apply_availability(self.lanes, self._avail)
+        self._probe_due[key] = mono + PROBE_INTERVAL
 
     def _refresh_badges(self, token, proxies, fp):
         try:
@@ -342,8 +419,66 @@ class QuestManager(threading.Thread):
                      "image": b.get("imageURL")}
                     for b in ((data.get("currentUser") or {}).get("availableBadges") or [])
                 ]
+            owned = {b["set_id"] for b in self.badges}
+            if self._owned_sets is not None and owned != self._owned_sets:
+                # Neues Abzeichen kann eine gesperrte Stufe öffnen (Plinfa -> Pliprin).
+                self._probe_due = {}
+                self.last_refresh = 0.0
+            self._owned_sets = owned
         except Exception as e:  # noqa: BLE001
             self._log(f"Badge-Liste nicht geladen: {e}")
+        self._refresh_emotes(token, proxies, fp)
+
+    def _refresh_emotes(self, token, proxies, fp):
+        """Legendäre Emotes: Sammlung und ungeöffnete Kisten (nur lesen)."""
+        try:
+            data = self._gql(token, proxies, fp, "LegendaryEmoteSeason",
+                             quest.GQL_LEGENDARY, {"channelID": None})
+        except Exception as e:  # noqa: BLE001
+            logger.debug("legendary emotes failed: %s", e)
+            return
+        new = quest.parse_legendary(data)
+        with self._lock:
+            old = self.emotes
+            if old and new:
+                had = {e["token"] for e in old["pool"] if e["owned"]}
+                for e in new["pool"]:
+                    if e["owned"] and e["token"] not in had:
+                        self._log(f"🎉 Legendäres Emote erhalten: {e['token']} ({e['tier'].lower()})",
+                                  event=True)
+                if sum(new["chests"].values()) > sum(old["chests"].values()):
+                    self._log(f"🎁 Neue Emote-Kiste: {sum(new['chests'].values())} ungeöffnet",
+                              event=True)
+            self.emotes = new
+
+    def open_chests(self) -> dict:
+        """UI: alle ungeöffneten Emote-Kisten öffnen (wie der Knopf im Twitch-Chat).
+        Das Ergebnis kommt bei Twitch asynchron; hier wird danach die Sammlung neu gelesen."""
+        token, proxies, fp, _ = self._creds(self._username or quest.DEFAULT_ACCOUNT)
+        self._refresh_emotes(token, proxies, fp)
+        chests = (self.emotes or {}).get("chests") or {}
+        if not sum(chests.values()):
+            return {"ok": False, "error": "keine ungeöffnete Kiste"}
+        channel_id = self._ref_channel_id
+        if not channel_id:
+            node = self._directory_node(token, proxies, fp, {JUST_CHATTING}, limit=1)
+            channel_id = (node or {}).get("id")
+        if not channel_id:
+            return {"ok": False, "error": "kein Kanal für die Anfrage gefunden"}
+        try:
+            res = self._gql(token, proxies, fp, "EmoteLevelingOpenChests", quest.GQL_OPEN_CHESTS,
+                            {"input": {"channelID": channel_id, "freeCount": chests.get("free", 0),
+                                       "paidCount": chests.get("paid", 0),
+                                       "shouldOpenFtue": chests.get("ftue", 0) > 0}})
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+        err = (res.get("openChests") or {}).get("error")
+        if err:
+            return {"ok": False, "error": f"{err.get('code')}: {err.get('message') or ''}".strip(": ")}
+        self._log(f"Emote-Kisten geöffnet ({sum(chests.values())})", event=True)
+        time.sleep(4)   # Twitch bucht asynchron
+        self._refresh_emotes(token, proxies, fp)
+        return {"ok": True, "error": None}
 
     def _lane_by_id(self, lane_id):
         """Erste OFFENE Gruppe der Lane (Glutexo/Glurak teilen sich eine Lane-ID)."""
@@ -474,21 +609,34 @@ class QuestManager(threading.Thread):
         if time.monotonic() - self._last_dir_lookup < LIVE_CACHE:
             return None
         self._last_dir_lookup = time.monotonic()
+        node = self._directory_node(token, proxies, fp, lane.categories, exclude=exclude)
+        if node:
+            self._live_cache.pop(node["login"], None)  # frisch holen
+            return node["login"]
+        return None
+
+    def _directory_node(self, token, proxies, fp, categories, exclude=None, limit=4):
+        """{"id", "login"} des größten Live-Kanals in einer der Kategorien."""
         # Just Chatting zuerst (immer gut gefüllt), dann die übrigen Kategorien.
-        cats = sorted(lane.categories, key=lambda c: (c != "509658", c))
-        for cat in cats[:4]:
-            for langs in (["DE"], None):
+        cats = sorted(categories, key=lambda c: (c != JUST_CHATTING, c))
+        # Spiele-Kampagnen zählen nur auf Kanälen mit aktivierten Drops -> die zuerst.
+        # Twitch-weite Kampagnen (Pokémon: Just Chatting u. a.) zählen überall.
+        if JUST_CHATTING in categories:
+            tries = [(None, ["DE"]), (None, None)]
+        else:
+            tries = [(["DROPS_ENABLED"], ["DE"]), (["DROPS_ENABLED"], None), (None, None)]
+        for cat in cats[:limit]:
+            for filters, langs in tries:
                 try:
                     d = self._gql(token, proxies, fp, "QuestDirectory", quest.GQL_DIRECTORY,
-                                  {"id": cat, "langs": langs})
+                                  {"id": cat, "langs": langs, "filters": filters})
                 except Exception as e:  # noqa: BLE001
                     logger.debug("directory %s failed: %s", cat, e)
                     continue
                 edges = ((d.get("game") or {}).get("streams") or {}).get("edges") or []
-                login = quest.pick_from_directory(edges, lane.categories, exclude=exclude)
-                if login:
-                    self._live_cache.pop(login, None)  # frisch holen
-                    return login
+                node = quest.directory_best(edges, set(categories), exclude=exclude)
+                if node:
+                    return node
         return None
 
     def _stop_watch(self, reason: str):
@@ -608,49 +756,13 @@ class QuestManager(threading.Thread):
                 w = {k: (v.isoformat() if isinstance(v, datetime) else v)
                      for k, v in self.watch.items()}
                 w["lane_name_de"] = quest.german_name(self.watch["lane_name"])
-            selected = self._selected_for(self.lanes)
-            lanes = []
-            for l in self.lanes:
-                d = l.to_dict()
-                d["selected"] = (l.lane == selected)
-                d["day_complete"] = quest.day_complete(l, now)
-                r = quest.ready_at(l, now)
-                d["ready_at"] = r.isoformat() if r else None
-                b = self.blocked.get(l.key)
-                d["blocked_until"] = b.isoformat() if b and b > now else None
-                lanes.append(d)
-            listed = {c["id"] for c in self.discovered}
-            campaigns = []
-            owned = {b.get("set_id") for b in self.badges}
-            for c in self.discovered:
-                e = {k: v for k, v in c.items() if k != "raw"}
-                e["in_inventory"] = c["id"] in self._inventory_ids
-                e["state"] = quest.campaign_state(c["id"], c["auto_key"],
-                                                  e["in_inventory"], self._cfg)
-                # Fertige Kampagnen fallen aus dem Inventar und sähen sonst wie neu aus.
-                e["complete"] = bool(c["badge_sets"]) and set(c["badge_sets"]) <= owned
-                e["auto"] = bool(c["auto_key"]) and c["auto_key"] in (self._cfg.get("auto_keys") or [])
-                campaigns.append(e)
-            # Begonnene Kampagnen, die die Liste nicht (mehr) führt, bleiben schaltbar.
-            for l in self.lanes:
-                if l.campaign_id in listed:
-                    continue
-                listed.add(l.campaign_id)
-                campaigns.append({
-                    "id": l.campaign_id, "name": l.campaign_name, "brand": "", "game": "",
-                    "image": "", "start": None,
-                    "end": l.campaign_end.isoformat() if l.campaign_end else None,
-                    "upcoming": False, "auto_key": "", "auto_label": "", "groups": [],
-                    "in_inventory": True, "auto": False, "complete": False, "badge_sets": [],
-                    "startable": True,
-                    "state": quest.campaign_state(l.campaign_id, "", True, self._cfg),
-                })
+            lanes = self._lanes_view(now)
             return {
                 "account": self._username,
-                "campaigns": campaigns,
                 "user_id": self.user_id,
                 "lanes": lanes,
                 "badges": list(self.badges),
+                "emotes": self.emotes,
                 "watch": w,
                 "decision": ({"action": self.decision.action, "reason": self.decision.reason,
                               "lane": self.decision.lane.lane if self.decision.lane else None,
@@ -662,6 +774,80 @@ class QuestManager(threading.Thread):
                 if self.last_refresh else None,
                 "log": list(self.log)[-30:],
             }
+
+
+    def _lanes_view(self, now) -> list:
+        selected = self._selected_for(self.lanes)
+        lanes = []
+        for l in self.lanes:
+            d = l.to_dict()
+            d["selected"] = (l.lane == selected)
+            d["day_complete"] = quest.day_complete(l, now)
+            r = quest.ready_at(l, now)
+            d["ready_at"] = r.isoformat() if r else None
+            b = self.blocked.get(l.key)
+            d["blocked_until"] = b.isoformat() if b and b > now else None
+            lanes.append(d)
+        return lanes
+
+    def campaigns_view(self, items: bool = False) -> list:
+        """Alle Kampagnen mit Belohnungen, Bedingungen und echtem Stand je Gruppe.
+        items=False lässt reine Spielgegenstand-Kampagnen weg (mehrere hundert)."""
+        with self._lock:
+            now = _now()
+            cfg = self._cfg
+            owned = {b.get("set_id") for b in self.badges}
+            images = {b.get("set_id"): b.get("image") for b in self.badges}
+            lanes = {l["group_id"]: l for l in self._lanes_view(now)}
+            watching = self.watch["group_id"] if self.watch else None
+            sources = quest.reward_sources(self.discovered)
+            auto_keys = cfg.get("auto_keys") or []
+
+            def view(c, groups, in_inventory, state, why):
+                out_groups = []
+                for g in groups:
+                    e = {k: v for k, v in g.items() if k != "category_ids"}
+                    lane = lanes.get(g["id"])
+                    e.update(quest.group_view(g, lane, self._avail.get(g["id"]), owned,
+                                              watching == g["id"]))
+                    e["progress"] = lane
+                    pre = quest.prerequisite_set(g)
+                    e["prereq"] = ({"set": pre, "name": quest.german_name(pre).capitalize(),
+                                    "owned": pre in owned, "image": images.get(pre) or "",
+                                    "sources": sources.get(pre, [])} if pre else None)
+                    out_groups.append(e)
+                e = {k: v for k, v in c.items() if k not in ("raw", "groups")}
+                e["description"] = (e.get("description") or "")[:700]
+                e.update(groups=out_groups, in_inventory=in_inventory, state=state, why=why,
+                         auto=bool(c["auto_key"]) and c["auto_key"] in auto_keys)
+                e["bucket"] = quest.campaign_bucket(e, state)
+                return e
+
+            out = []
+            listed = set()
+            for c in self.discovered:
+                listed.add(c["id"])
+                if not items and c["types"] == ["item"]:
+                    continue
+                inv = c["id"] in self._inventory_ids
+                state, why = quest.campaign_decision(c["id"], c["auto_key"], inv, cfg, c)
+                out.append(view(c, c["groups"], inv, state, why))
+            # Begonnene Kampagnen, die die Liste nicht (mehr) führt, bleiben schaltbar.
+            rest = {}
+            for l in self.lanes:
+                if l.campaign_id not in listed:
+                    rest.setdefault(l.campaign_id, []).append(l)
+            for cid, ls in rest.items():
+                groups = [quest.group_from_lane(l) for l in ls]
+                state, why = quest.campaign_decision(cid, "", True, cfg)
+                c = {"id": cid, "name": ls[0].campaign_name, "brand": "", "game": "",
+                     "image": "", "description": "", "details_url": "", "start": None,
+                     "end": ls[0].campaign_end.isoformat() if ls[0].campaign_end else None,
+                     "upcoming": False, "auto_key": "", "auto_label": "", "startable": True,
+                     "types": sorted({t for g in groups for t in g["types"]}),
+                     "auto_types": [], "max_group_minutes": 0, "badge_sets": []}
+                out.append(view(c, groups, True, state, why))
+            return out
 
 
 quest_manager = QuestManager()

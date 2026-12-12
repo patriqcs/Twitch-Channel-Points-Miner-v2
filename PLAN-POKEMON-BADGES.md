@@ -6,6 +6,10 @@
 > Quellen: Twitch-Blog 24.08. + 16.10.2026, StreamDatabase, Twitch-Web-Bundles (GQL-Operationen
 > extrahiert), Live-Abfrage des Account-Stands im Container (read-only).
 
+> **Nachtrag 2026-12-12:** Vorbedingungen (Vorstufe im Besitz) zeigt nur `DropChannelCampaignsProgress`
+> ehrlich an, nicht die Kampagnenliste; das Modul prüft das jetzt vor dem Schauen. Dazu alle Kampagnen
+> mit Belohnungsart/Bedingung im Tab, Auto-Freigabe neuer Kampagnen und Legendäre Emotes — siehe STAND.md.
+
 ## 1. Was die „Drops" wirklich sind
 
 Die Pokémon-Badges sind **keine klassischen Game-Drops** (`DropCampaign` / `timeBasedDrops`,

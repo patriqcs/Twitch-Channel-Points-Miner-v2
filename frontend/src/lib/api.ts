@@ -279,7 +279,12 @@ export interface QuestConfig {
   pool_raw: string;
   max_minutes: number;
   stall_minutes: number;
+  auto_new: boolean;
+  auto_types: QuestRewardType[];
+  auto_max_minutes: number;
 }
+
+export type QuestRewardType = "badge" | "emote" | "chest" | "code" | "item" | "other";
 
 export interface QuestLane {
   group_id: string;
@@ -314,6 +319,50 @@ export interface QuestLane {
   blocked_until: string | null;
   seed: boolean;
   enabled: boolean;
+  checked: boolean;
+  locked: boolean;
+}
+
+export interface QuestReward {
+  name: string;
+  type: QuestRewardType;
+  thumbnail: string;
+  badge_set: string;
+  pool: { name: string; thumbnail: string; badge_set: string }[];
+}
+
+export interface QuestGroup {
+  id: string;
+  name: string;
+  name_de: string;
+  kind: string; // watch | sub | event_triggered | …
+  minutes: number; // Soll je Tag
+  watched: number; // Stand im laufenden Fenster
+  repeat: number;
+  subs: number;
+  requirement: string;
+  thumbnail: string;
+  rewards: QuestReward[];
+  types: QuestRewardType[];
+  categories: string[];
+  category_count: number;
+  channel_bound: boolean;
+  track: string;
+  lane: string;
+  needs_selection: boolean;
+  startable: boolean;
+  state: "done" | "running" | "waiting" | "ready" | "locked" | "sub" | "item" | "manual";
+  grants: number;
+  absent: boolean;
+  checked: boolean;
+  progress: QuestLane | null;
+  prereq: {
+    set: string;
+    name: string;
+    owned: boolean;
+    image: string;
+    sources: { campaign: string; group: string; kind: string; requirement: string }[];
+  } | null;
 }
 
 export interface QuestCampaign {
@@ -327,10 +376,15 @@ export interface QuestCampaign {
   upcoming: boolean;
   auto_key: string;
   auto_label: string;
-  groups: { name: string; minutes: number; repeat: number; thumbnail: string; categories: string[]; category_count: number }[];
+  description: string;
+  details_url: string;
+  groups: QuestGroup[];
+  types: QuestRewardType[];
+  max_group_minutes: number;
   in_inventory: boolean;
   state: "on" | "off" | "new";
-  complete: boolean;
+  why: "hand" | "spiel" | "begonnen" | "auto" | "";
+  bucket: "upcoming" | "running" | "active" | "available" | "blocked" | "subs" | "items" | "done";
   startable: boolean;
   auto: boolean;
 }
@@ -345,8 +399,12 @@ export interface QuestStatus {
   account: string;
   user_id: string;
   lanes: QuestLane[];
-  campaigns: QuestCampaign[];
   badges: QuestBadge[];
+  emotes: {
+    name: string;
+    pool: { token: string; tier: string; owned: boolean; image: string }[];
+    chests: { free: number; paid: number; ftue: number };
+  } | null;
   watch: {
     lane: string;
     group_id?: string;
@@ -513,6 +571,9 @@ export const api = {
   putQuestConfig: (body: Partial<QuestConfig>) =>
     req<QuestConfig>("/api/quest/config", { method: "PUT", body: JSON.stringify(body) }),
   getQuestStatus: () => req<QuestStatus>("/api/quest/status"),
+  getQuestCampaigns: (items: boolean) =>
+    req<QuestCampaign[]>(`/api/quest/campaigns${items ? "?items=1" : ""}`),
+  questOpenChests: () => req<{ ok: boolean }>("/api/quest/chests/open", { method: "POST" }),
   questRefresh: () => req<{ ok: boolean }>("/api/quest/refresh", { method: "POST" }),
   questCampaign: (id: string, enabled: boolean) =>
     req<{ ok: boolean }>("/api/quest/campaign", { method: "POST", body: JSON.stringify({ id, enabled }) }),

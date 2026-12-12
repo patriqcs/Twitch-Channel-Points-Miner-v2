@@ -1,3 +1,40 @@
+## Neu (2026-12-12, „Badges“-Tab: alle Kampagnen mit Belohnungen/Bedingungen, echter Stand vor dem Schauen, Auto-Freigabe, Legendäre Emotes)
+
+- **Auslöser/Bug:** Die neuen Pokémon-Kampagnen („Pokémon Holiday Collection“, seit 10.12.) hingen bei 0 min.
+  Das Modul schaute Entwicklungen, die der Account nicht verdienen kann (Alpollo ohne Nebulak, Pliprin ohne
+  Plinfa, Entoron/Lahmus/Relaxo ohne die Sub-Pokémon), je 2× ~10 min, dann 6 h Pause, endlos.
+  Ursache: `self` in der Kampagnenliste ist ein Platzhalter und meldet `hasPreconditionsMet: true`.
+- **Echter Stand = `DropChannelCampaignsProgress` eines Live-Kanals** (live geprüft 12.12.):
+  `self: null` = Vorbedingung fehlt; Gruppe/Kampagne fehlt ganz = für den Account nicht verfügbar
+  (Vorstufe, Region, Kontingent — z. B. „D&D Red Dragon Badge“ auch auf Drops-Kanälen nicht da);
+  fertige Gruppen stehen als `CLAIMED` drin (auch Emotes, die kein Abzeichen-Set haben).
+  Twitch liefert kein Feld, WAS die Vorbedingung ist → Evolutionskette steht von Hand in `quest.EVOLVES_FROM`.
+- **Umbau Backend:** `quest_manager._probe` prüft je Kategorie-Gruppe einen Live-Kanal (alle 6 h, nach neuer
+  Kampagnenliste und sobald sich der Abzeichen-Besitz ändert; höchstens eine Prüfung je 20 s). Seed-Lanes
+  bekommen den echten Stand (`quest.apply_availability`); ungeprüfte Seeds werden erst geprüft, dann geschaut.
+  Verzeichnis-Suche für Spiele-Kampagnen nimmt zuerst Kanäle mit `systemFilters: [DROPS_ENABLED]`.
+- **Kampagnenmodell:** `parse_discovery` listet jetzt ALLE Kampagnen; je Gruppe Bedingung (watch/sub/event,
+  Minuten × Tage, Subs), Belohnungen mit Art (`badge|emote|chest|code|item`), Kategorien, `startable`.
+  `group_view` → Zustand je Gruppe (done/running/waiting/ready/locked/sub/item/manual), `campaign_bucket` →
+  Abschnitt (running/active/available/blocked/subs/items/done/upcoming). Neue API `GET /api/quest/campaigns`
+  (`?items=1` nimmt die reinen Spielgegenstand-Kampagnen dazu, sonst ~100 KB statt ~700 KB);
+  `status` führt keine Kampagnen mehr.
+- **Auto-Freigabe neuer Kampagnen:** Settings `QUEST_AUTO_NEW` (Default an), `QUEST_AUTO_TYPES`
+  (Default badge, emote, chest), `QUEST_AUTO_MAX_MINUTES` (Default 240, je Belohnung = Minuten × Tage).
+  Regel `campaign_decision`: von Hand aus > von Hand an > Spiel-Dauerfreigabe > begonnen > automatisch.
+  Nur Kampagnen, bei denen reines Zuschauen reicht. Stand 12.12.: neun Kampagnen automatisch
+  (RuneScape ×2, Dragonwilds, Warframe, Tarkov, OSRS, Sea of Thieves-Emote, WoT-Emote, Poké Ball).
+- **Legendäre Emotes** (Twitch-Funktion seit 09.12., intern „Emote Leveling“, keine Drops-Kampagne):
+  `LegendaryEmoteSeason(channelID: null)` liefert Sammlung (20 Emotes, 4 Seltenheiten) und ungeöffnete
+  Kisten (`FREE|PAID|FTUE`). Anzeige im Tab; Knopf „Kisten öffnen“ → Mutation `EmoteLevelingOpenChests`
+  (`{channelID, freeCount, paidCount, shouldOpenFtue}`). **Die Mutation ist NICHT live getestet** (aus den
+  Web-Bundles rekonstruiert; Ergebnis kommt bei Twitch asynchron per PubSub `user-emote-chest-events.<id>`).
+  Watch-Streak-Fortschritt Richtung Kiste gibt die API nicht her (Vergabe serverseitig).
+  Stand patriQcs 12.12.: 1/20 Emotes (LULRare), 8 ungeöffnete Kisten (7 Premium, 1 normal).
+- **UI:** Abschnitte, Filter nach Belohnungsart und Bedingung, Suche, je Belohnung Bild/Bedingung/Fortschritt
+  und Klartext-Grund, warum sie nicht läuft („Braucht zuerst Plinfa. Herkunft: Poké Ball …“).
+- Sub-Belohnungen und Spielgegenstände werden nur angezeigt, nie gefarmt (das Modul kauft keine Subs).
+
 ## Neu (2026-11-22, „Badges“-Tab farmt auch GTA VI — Kampagnen ohne Lane; dazu Kampagnen-Erkennung mit Freigabe; beides ausgerollt 22.11.)
 
 - Auslöser: „GTAVI Launch Celebration“ (Kampagne `b7669f9e-c69c-4a9b-a3b2-36266c1bdfc0`, 18.11.–01.12.2026
