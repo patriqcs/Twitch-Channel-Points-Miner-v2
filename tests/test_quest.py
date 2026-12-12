@@ -825,3 +825,79 @@ def test_forecast_counts_identical_rewards_one_after_another():
     # je Tag 3 x 20 min nacheinander: der letzte Ball ist 40 min nach dem ersten fertig
     assert timedelta(minutes=35) <= etas[2] - etas[0] <= timedelta(minutes=45)
     assert timedelta(days=2) < etas[2] - NOW < timedelta(days=2, hours=2)
+
+
+# ---------------------------------------------------------------- Ausbaustufe 3
+def _single(name, cats, end=None, campaign="c-" , minutes=30):
+    """Einmalige Belohnung ohne Lane-Auswahl (30 min, 1 Tag)."""
+    l = quest.parse_campaigns(_inventory([_group(name, "", repeat=1, required=minutes)]),
+                              now=NOW)[0]
+    l.lane, l.track, l.categories = "", "", set(cats)
+    l.campaign_id = campaign + name
+    if end is not None:
+        l.campaign_end = end
+    return l
+
+
+def test_fresh_first_prefers_multi_day_rewards_unless_a_deadline_is_near():
+    multi = _balls()[0]
+    multi.campaign_end = NOW + timedelta(days=40)
+    once = _single("Xeno", {"1"}, end=NOW + timedelta(days=10))
+    # ohne die Regel gewinnt die frühere Frist
+    assert quest.plan([multi, once], None, NOW, []).lane is once
+    assert quest.plan([multi, once], None, NOW, [], fresh_first=True).lane is multi
+    once.campaign_end = NOW + timedelta(hours=20)
+    assert quest.plan([multi, once], None, NOW, [], fresh_first=True).lane is once
+    # Reihenfolge von Hand schlägt beides
+    once.campaign_end = NOW + timedelta(days=10)
+    assert quest.plan([multi, once], None, NOW, [], order=[once.campaign_id],
+                      fresh_first=True).lane is once
+
+
+def test_bundle_score_counts_other_campaigns_once_and_ignores_twins():
+    a, b, c = _balls()
+    for l in (a, b, c):
+        l.categories = {"509658", "7"}
+    poke = _single("Poke", {"509658"})
+    game = _single("Rune", {"7", "8"})
+    lanes = [a, b, c, poke, game]
+    assert quest.bundle_score("509658", a, lanes) == 1      # nur der Poké Ball
+    assert quest.bundle_score("7", a, lanes) == 1
+    assert quest.bundle_score("509658", poke, lanes) == 1   # drei Zwillinge zählen einfach
+    assert quest.rank_categories(game, lanes)[0] == "7"
+
+
+def test_pick_channel_takes_the_best_scoring_live_channel():
+    live = {"a": ("1", True), "b": ("1", True), "c": ("2", True)}
+    assert quest.pick_channel(["a", "b", "c"], live, {"1"}, None) == "a"
+    assert quest.pick_channel(["a", "b", "c"], live, {"1"}, None,
+                              score=lambda l: 1 if l == "b" else 0) == "b"
+    assert quest.pick_channel(["a", "b"], live, {"1"}, None, exclude={"b"},
+                              score=lambda l: 1 if l == "b" else 0) == "a"
+
+
+def test_track_lines_orders_started_then_shorter_and_respects_manual_priority():
+    lanes = _lanes(_group("Prinplup", "l-pip", grants=1), _group("Empoleon", "l-pip"),
+                   _group("Golduck", "l-duck"), _group("Slowbro", "l-slow"))
+    lines = quest.track_lines(lanes, [])
+    assert [e["lane"] for e in lines] == ["l-pip", "l-duck", "l-slow"]
+    assert lines[0]["days_left"] == 5 and lines[1]["days_left"] == 3
+    assert lines[0]["names"] == ["Prinplup", "Empoleon"] and not lines[0]["manual"]
+    lines = quest.track_lines(lanes, ["slowbro"])
+    assert lines[0]["lane"] == "l-slow" and lines[0]["manual"]
+
+
+def test_sub_advice_groups_categories_serving_the_same_rewards():
+    def g(name, subs, cmap, state="sub"):
+        return {"kind": "sub", "state": state, "name": name, "name_de": name, "subs": subs,
+                "category_map": cmap, "thumbnail": "", "channel_bound": False}
+    views = [
+        {"name": "Fallout Pets", "end": None, "groups": [g("Pets", 1, {"5": "Fallout 76"})]},
+        {"name": "Fallout Dog", "end": None, "groups": [g("Dog", 1, {"5": "Fallout 76"})]},
+        {"name": "SoT", "end": None, "groups": [g("Gift", 2, {"9": "Sea of Thieves"}),
+                                                g("Gift", 3, {"9": "Sea of Thieves"})]},
+        {"name": "Fertig", "end": None, "groups": [g("X", 1, {"5": "Fallout 76"}, "done")]},
+    ]
+    adv = quest.sub_advice(views)
+    assert adv[0]["categories"] == ["Fallout 76"] and adv[0]["count"] == 2
+    assert adv[1]["count"] == 1 and adv[1]["subs"] == 2   # günstigste Variante

@@ -109,6 +109,14 @@ class QuestManager(threading.Thread):
         self._last_dir_lookup = 0.0
         self._account_id: "int | None" = None
         self._username: str = ""
+        self._rest_until = 0.0          # monotonic: kurze Pause zwischen zwei Sitzungen
+        self._ref_groups: set = set()   # Reward-Gruppen, die der geschaute Kanal führt
+        self._precheck_miss: dict = {}  # lane.key -> abgelehnte Kanäle in Folge
+        self._stall_blocks: dict = {}   # lane.key -> {"until", "name"}: wegen Stillstand pausiert
+        self._state_loaded = False
+        self._state_saved = ""
+        self._error_since: "datetime | None" = None
+        self._history: "dict | None" = None   # {"badges": {set: {...}}, "emotes": {...}}
 
     # ------------------------------------------------------------ lifecycle
     def stop(self):
@@ -129,6 +137,11 @@ class QuestManager(threading.Thread):
                 self.last_error = str(e)
                 self._log(f"Fehler: {e}")
                 logger.exception("quest tick failed")
+            if self.last_error:
+                self._error_since = self._error_since or _now()
+            else:
+                self._error_since = None
+            self._save_state()
             self._wake.wait(self.tick)
             self._wake.clear()
         self._stop_watch("Manager gestoppt")
@@ -148,6 +161,61 @@ class QuestManager(threading.Thread):
                     s.commit()
             except Exception:  # noqa: BLE001
                 logger.exception("quest event not recorded")
+
+    # Sperren und Stillstände überstehen Neustarts (sonst probiert das Modul nach
+    # jedem Deploy dieselben nicht zählenden Kanäle noch einmal durch).
+    def _load_state(self):
+        import json as _json
+        self._state_loaded = True
+        try:
+            with Session(engine) as s:
+                raw = _json.loads(quest._get(s, quest.STATE_KEY, "") or "{}")
+        except Exception:  # noqa: BLE001
+            logger.exception("quest state not loaded")
+            return
+        now = _now()
+
+        def dts(d):
+            out = {}
+            for k, v in (d or {}).items():
+                t = quest._parse_dt(v)
+                if t is not None and t > now:
+                    out[k] = t
+            return out
+        self.blocked.update(dts(raw.get("blocked")))
+        self._bad_channels.update(dts(raw.get("bad_channels")))
+        for k, v in (raw.get("stall_blocks") or {}).items():
+            t = quest._parse_dt((v or {}).get("until"))
+            if t is not None and t > now:
+                self._stall_blocks[k] = {"until": t, "name": v.get("name") or ""}
+        if raw.get("stalls_day") == datetime.now().strftime("%Y-%m-%d"):
+            self._lane_stalls.update({k: int(v) for k, v in (raw.get("stalls") or {}).items()})
+        self._state_saved = self._state_dump()
+
+    def _state_dump(self) -> str:
+        import json as _json
+        return _json.dumps({
+            "blocked": {k: v.isoformat() for k, v in self.blocked.items()},
+            "bad_channels": {k: v.isoformat() for k, v in self._bad_channels.items()},
+            "stall_blocks": {k: {"until": v["until"].isoformat(), "name": v["name"]}
+                             for k, v in self._stall_blocks.items()},
+            "stalls": dict(self._lane_stalls),
+            "stalls_day": datetime.now().strftime("%Y-%m-%d"),
+        }, sort_keys=True)
+
+    def _save_state(self):
+        if not self._state_loaded:
+            return
+        try:
+            dump = self._state_dump()
+            if dump == self._state_saved:
+                return
+            with Session(engine) as s:
+                quest.set_setting(s, quest.STATE_KEY, dump)
+                s.commit()
+            self._state_saved = dump
+        except Exception:  # noqa: BLE001
+            logger.exception("quest state not saved")
 
     def _creds(self, username: str):
         with Session(engine) as s:
@@ -172,6 +240,8 @@ class QuestManager(threading.Thread):
             cfg = quest.get_config(s)
             cover_cfg = cover.get_config(s)
         self._cfg = cfg
+        if not self._state_loaded:
+            self._load_state()
         if not cfg["enabled"]:
             if self.watch:
                 self._stop_watch("Modul deaktiviert")
@@ -222,7 +292,7 @@ class QuestManager(threading.Thread):
                 return
 
         # --- laufende Sitzung bewerten
-        if self.watch:
+        if self.watch and not self.watch.get("free"):
             lane = self._lane_by_group(self.watch["group_id"])
             if lane is None:
                 self._stop_watch("Reward-Gruppe verschwunden")
@@ -266,7 +336,10 @@ class QuestManager(threading.Thread):
                     self._lane_stalls.pop(lane.key, None)
                     self._log(f"{quest.german_name(lane.name)}: Tag {lane.grants}/{lane.repeat_times} voll "
                               f"({lane.minutes}/{lane.required_minutes} min)", event=True)
-                    self._stop_watch("Tagesziel erreicht")
+                    # Nicht auf die Minute abschalten: die Sitzung bleibt offen, bis der
+                    # Planer sie einer anderen Belohnung zuordnet oder sie ausläuft.
+                    self.watch["free"] = True
+                    self._precheck_miss.pop(lane.key, None)
                     self.last_refresh = 0.0
                 elif outcome in ("stalled", "capped"):
                     ch = self.watch["channel"]
@@ -282,6 +355,8 @@ class QuestManager(threading.Thread):
                     else:
                         until = lane.window_end or (now + timedelta(hours=BLOCK_FALLBACK_HOURS))
                         self.blocked[lane.key] = until
+                        self._stall_blocks[lane.key] = {"until": until,
+                                                        "name": quest.german_name(lane.name)}
                         self._log(f"{quest.german_name(lane.name)}: kein Fortschritt auch auf {ch} ({outcome}, "
                                   f"{lane.minutes} min) -> Lane bis {until.astimezone().strftime('%d.%m. %H:%M')} pausiert",
                                   event=True)
@@ -289,13 +364,14 @@ class QuestManager(threading.Thread):
 
         # --- planen
         selected = self._selected_for(self.lanes)
+        self._stall_blocks = {k: v for k, v in self._stall_blocks.items()
+                              if v["until"] > now and k in self.blocked}
         d = quest.plan([l for l in self.lanes if l.enabled], selected, now,
-                       cfg["priority"], self.blocked, cfg["order"])
+                       cfg["priority"], self.blocked, cfg["order"], cfg["fresh_first"])
         self.decision = d
         self.resume_at = d.resume_at
         if d.action != "watch":
-            if self.watch:
-                self._stop_watch(d.reason)
+            self._wind_down(cfg, now, token, proxies, fp, ua_web, d.reason)
             return
 
         lane = d.lane
@@ -311,16 +387,77 @@ class QuestManager(threading.Thread):
                 self.blocked[lane.key] = now + timedelta(minutes=10)
             else:
                 self._probe_first = key
+            self._wind_down(cfg, now, token, proxies, fp, ua_web, "Wechsel der Reward-Gruppe")
             return
         if d.switch:
             if not self._select_lane(token, proxies, fp, lane):
                 return
-        if self.watch and self.watch["group_id"] != lane.group_id:
-            self._stop_watch("Wechsel der Reward-Gruppe")
+        if self.watch and (self.watch["group_id"] != lane.group_id or self.watch.get("free")):
+            if self._can_retarget(lane, cfg):
+                # Dieselbe Sitzung zählt auch für die nächste Belohnung -> weiterschauen.
+                self._retarget(lane, now)
+            elif self._keep_free(cfg, now):
+                self._player_tick(token, proxies, fp, ua_web)
+                return
+            else:
+                self._stop_watch("Sitzung beendet" if self.watch.get("free")
+                                 else "Wechsel der Reward-Gruppe")
         if not self.watch:
+            if time.monotonic() < self._rest_until:
+                return      # kurze Pause zwischen zwei Sitzungen
             self._start_watch(token, proxies, fp, lane, cfg, cover_cfg)
         if self.watch:
             self._player_tick(token, proxies, fp, ua_web)
+
+    # ------------------------------------------------------------ Sitzung weiterführen
+    def _keep_free(self, cfg, now) -> bool:
+        """Eine Sitzung, deren Tagesziel erreicht ist, läuft noch ein paar Minuten
+        weiter (ein Mensch schaltet nicht nach exakt 20 Minuten ab)."""
+        w = self.watch
+        if not w or not w.get("free") or not cfg.get("humanize"):
+            return False
+        if "linger_until" not in w:
+            w["linger_until"] = now + timedelta(seconds=random.randint(90, 480))
+        return now < w["linger_until"]
+
+    def _wind_down(self, cfg, now, token, proxies, fp, ua_web, reason: str):
+        """Sitzung ohne neues Ziel: auslaufen lassen, solange sie darf, sonst beenden."""
+        if not self.watch:
+            return
+        if self._keep_free(cfg, now):
+            self._player_tick(token, proxies, fp, ua_web)
+        else:
+            self._stop_watch("Sitzung beendet" if self.watch.get("free") else reason)
+
+    def _counts_here(self, lane) -> bool:
+        """Führt der geschaute Kanal die Reward-Gruppe (oder einen Zwilling)?"""
+        if not self._ref_groups:
+            return quest.JUST_CHATTING in lane.categories
+        if lane.group_id in self._ref_groups:
+            return True
+        return any(quest.twins(lane, o) and o.group_id in self._ref_groups for o in self.lanes)
+
+    def _can_retarget(self, lane, cfg) -> bool:
+        w = self.watch
+        if not w or not cfg.get("bundle") or w.get("kind") == "rescue":
+            return False
+        if w["channel"] in self._bad_channels or str(w.get("game_id")) not in lane.categories:
+            return False
+        return self._counts_here(lane)
+
+    def _retarget(self, lane, now):
+        w = self.watch
+        window_open = lane.window_end is not None and now < lane.window_end
+        minutes0 = lane.minutes if window_open else 0
+        if w["group_id"] != lane.group_id:
+            self._log(f"Bleibe auf {w['channel']} für {quest.german_name(lane.name)} "
+                      f"— Tag {lane.grants + 1}/{lane.repeat_times}, "
+                      f"{minutes0}/{lane.required_minutes} min", event=True)
+        w.update(lane=lane.lane, key=lane.key, group_id=lane.group_id, lane_name=lane.name,
+                 started_at=now, start_minutes=minutes0, start_grants=lane.grants,
+                 last_minutes=minutes0, last_progress_at=now, seen={})
+        w.pop("free", None)
+        w.pop("linger_until", None)
 
     # ------------------------------------------------------------ Twitch state
     def _refresh(self, token, proxies, fp):
@@ -341,7 +478,9 @@ class QuestManager(threading.Thread):
             # Nicht jede begonnene Kampagne erscheint im Inventar (RuneScape zählte
             # am 12.12. Minuten, stand aber nie drin). Der Kanal-Fortschritt des
             # geschauten Kanals ist dann die einzige Quelle für den laufenden Stand.
-            self._avail.update(quest.parse_availability(extra))
+            groups = quest.parse_availability(extra)
+            self._avail.update(groups)
+            self._ref_groups = set(groups)
         cfg = self._cfg
         inv = ((data.get("currentUser") or {}).get("inventory") or {})
         inventory_ids = {c.get("id") for c in
@@ -492,6 +631,7 @@ class QuestManager(threading.Thread):
                 self.selected_badge = (((data.get("currentUser") or {}).get("selectedBadge")
                                         or {}).get("setID") or "")
             owned = {b["set_id"] for b in self.badges}
+            self._remember("badges", owned, {b["set_id"]: b.get("title") or "" for b in self.badges})
             if self._owned_sets is not None and owned != self._owned_sets:
                 # Neues Abzeichen kann eine gesperrte Stufe öffnen (Plinfa -> Pliprin).
                 self._probe_due = {}
@@ -545,6 +685,44 @@ class QuestManager(threading.Thread):
                     self._log(f"🎁 Neue Emote-Kiste: {sum(new['chests'].values())} ungeöffnet",
                               event=True)
             self.emotes = new
+        if new:
+            self._remember("emotes", {e["token"] for e in new["pool"] if e["owned"]}, {})
+            dates = (self._history or {}).get("emotes") or {}
+            for e in new["pool"]:
+                e["earned_at"] = (dates.get(e["token"]) or {}).get("at")
+
+    # Eigene Historie: Twitch nennt weder Datum noch Herkunft eines Abzeichens.
+    def _remember(self, kind: str, owned: set, titles: dict):
+        import json as _json
+        if self._history is None:
+            try:
+                with Session(engine) as s:
+                    self._history = _json.loads(quest._get(s, quest.HISTORY_KEY, "") or "{}")
+            except Exception:  # noqa: BLE001
+                logger.exception("quest history not loaded")
+                return
+        h = self._history
+        known_key = f"known_{kind}"
+        first = known_key not in h
+        known = set(h.get(known_key) or [])
+        new = {x for x in owned if x and x not in known}
+        if not new and not first:
+            return
+        entries = h.setdefault(kind, {})
+        if not first:
+            sources = quest.reward_sources(self.discovered) if kind == "badges" else {}
+            for x in sorted(new):
+                src = (sources.get(x) or [None])[0] or {}
+                entries[x] = {"at": _now().isoformat(), "title": titles.get(x, ""),
+                              "campaign": src.get("campaign") or "",
+                              "requirement": src.get("requirement") or ""}
+        h[known_key] = sorted(known | {x for x in owned if x})
+        try:
+            with Session(engine) as s:
+                quest.set_setting(s, quest.HISTORY_KEY, _json.dumps(h))
+                s.commit()
+        except Exception:  # noqa: BLE001
+            logger.exception("quest history not saved")
 
     def open_chests(self) -> dict:
         """UI: alle ungeöffneten Emote-Kisten öffnen (wie der Knopf im Twitch-Chat)."""
@@ -834,7 +1012,13 @@ class QuestManager(threading.Thread):
         return info
 
     def _start_watch(self, token, proxies, fp, lane, cfg, cover_cfg):
-        pool = cfg["pool"] or list(cover_cfg.get("pool") or [])
+        pool = list(cfg["pool"] or list(cover_cfg.get("pool") or []))
+        streak = {}
+        if cfg.get("streak_channels"):
+            # Kanäle mit Watch-Streak: Farmen dort hält den Streak nebenbei.
+            streak = {s["login"]: s["value"] for s in self.streaks
+                      if s.get("live") and s.get("login") and not s.get("suspended")}
+            pool += [l for l in streak if l not in pool]
         live = {}
         for login in pool:
             info = self._stream_info(token, proxies, fp, login)
@@ -843,9 +1027,19 @@ class QuestManager(threading.Thread):
         now0 = _now()
         self._bad_channels = {k: v for k, v in self._bad_channels.items() if v > now0}
         bad = set(self._bad_channels)
-        channel = quest.pick_channel(pool, live, lane.categories, None, exclude=bad)
+        open_lanes = [l for l in self.lanes if l.enabled and not l.locked
+                      and (quest.ready_at(l, now0) or now0 + timedelta(days=1)) <= now0]
+        chosen = set(self.selected.values())
+
+        def score(login):
+            n = (quest.bundle_score(live[login][0], lane, open_lanes, chosen)
+                 if cfg.get("bundle") else 0)
+            return (n, 1 if login in streak else 0)
+        channel = quest.pick_channel(pool, live, lane.categories, None, exclude=bad,
+                                     score=score)
         if channel is None:
-            channel = self._channel_from_directory(token, proxies, fp, lane, exclude=bad)
+            channel = self._channel_from_directory(token, proxies, fp, lane, exclude=bad,
+                                                   open_lanes=open_lanes if cfg.get("bundle") else None)
         if channel is None:
             self.last_error = "kein Live-Kanal in einer zählenden Kategorie gefunden"
             if time.monotonic() - self._last_nochannel_log > 600:
@@ -856,6 +1050,8 @@ class QuestManager(threading.Thread):
         if not info or not info["live"]:
             return
         now = _now()
+        if cfg.get("precheck") and not self._precheck(token, proxies, fp, lane, channel, info, now):
+            return
         # Minutenstand zählt nur, solange das Fenster noch offen ist; ein
         # abgelaufenes Fenster zeigt bis zum nächsten Refresh den alten Stand.
         window_open = lane.window_end is not None and now < lane.window_end
@@ -876,22 +1072,56 @@ class QuestManager(threading.Thread):
                   f"— Tag {lane.grants + 1}/{lane.repeat_times}, {minutes0}/{lane.required_minutes} min",
                   event=True)
 
-    def _channel_from_directory(self, token, proxies, fp, lane, exclude=None):
+    def _precheck(self, token, proxies, fp, lane, channel, info, now) -> bool:
+        """Vor dem Schauen fragen, ob der Kanal die Belohnung überhaupt führt. Spart
+        die Minuten bis zur Stillstands-Erkennung. Lehnt die Prüfung drei Kanäle in
+        Folge ab, gilt sie für diese Belohnung als unzuverlässig und wird übergangen."""
+        if self._precheck_miss.get(lane.key, 0) >= 3:
+            return True
+        try:
+            cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
+                           quest.GQL_CHANNEL_PROGRESS, {"channelID": info["channel_id"]})
+            groups = quest.parse_availability(cp.get("channelDropCampaignsProgress") or None)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("precheck %s failed: %s", channel, e)
+            return True
+        if not groups:
+            return True     # leere Antwort sagt nichts aus
+        ids = {lane.group_id} | {o.group_id for o in self.lanes if quest.twins(lane, o)}
+        if ids & set(groups):
+            self._avail.update(groups)
+            self._ref_groups = set(groups)
+            self._precheck_miss.pop(lane.key, None)
+            return True
+        n = self._precheck_miss.get(lane.key, 0) + 1
+        self._precheck_miss[lane.key] = n
+        self._bad_channels[channel] = now + timedelta(hours=2)
+        self._last_dir_lookup = 0.0
+        self._log(f"{quest.german_name(lane.name)}: {channel} führt die Kampagne nicht -> "
+                  + ("anderer Kanal" if n < 3 else "Vorab-Prüfung für diese Belohnung ausgesetzt"))
+        return False
+
+    def _channel_from_directory(self, token, proxies, fp, lane, exclude=None, open_lanes=None):
         """Fallback: größter (bevorzugt deutscher) Live-Stream einer zählenden Kategorie.
         Höchstens alle 2 Minuten abgefragt (Cache wie _stream_info)."""
         if time.monotonic() - self._last_dir_lookup < LIVE_CACHE:
             return None
         self._last_dir_lookup = time.monotonic()
-        node = self._directory_node(token, proxies, fp, lane.categories, exclude=exclude)
+        order = None
+        if open_lanes is not None:
+            order = quest.rank_categories(lane, open_lanes, set(self.selected.values()))
+        node = self._directory_node(token, proxies, fp, lane.categories, exclude=exclude,
+                                    order=order)
         if node:
             self._live_cache.pop(node["login"], None)  # frisch holen
             return node["login"]
         return None
 
-    def _directory_node(self, token, proxies, fp, categories, exclude=None, limit=4):
+    def _directory_node(self, token, proxies, fp, categories, exclude=None, limit=4,
+                        order=None):
         """{"id", "login"} des größten Live-Kanals in einer der Kategorien."""
         # Just Chatting zuerst (immer gut gefüllt), dann die übrigen Kategorien.
-        cats = sorted(categories, key=lambda c: (c != JUST_CHATTING, c))
+        cats = order or sorted(categories, key=lambda c: (c != JUST_CHATTING, c))
         # Spiele-Kampagnen zählen nur auf Kanälen mit aktivierten Drops -> die zuerst.
         # Twitch-weite Kampagnen (Pokémon: Just Chatting u. a.) zählen überall.
         if JUST_CHATTING in categories:
@@ -916,6 +1146,9 @@ class QuestManager(threading.Thread):
         if self.watch:
             self._log(f"Watch beendet ({reason}): {self.watch['channel']}, "
                       f"{self.watch['beacons']} Minuten gemeldet")
+            if self._cfg.get("humanize") and self.watch.get("beacons"):
+                # Nicht im Sekundentakt von Kanal zu Kanal springen.
+                self._rest_until = time.monotonic() + random.randint(30, 240)
         self.watch = None
         self._player = None
         self._last_dir_lookup = 0.0  # nächster Start darf sofort im Verzeichnis suchen
@@ -976,7 +1209,7 @@ class QuestManager(threading.Thread):
             # Live-/Kategorie-Check (gecacht, alle LIVE_CACHE Sekunden)
             info = self._stream_info(token, proxies, fp, login)
             lane = self._lane_by_group(w["group_id"])
-            rescue = w.get("kind") == "rescue"
+            rescue = w.get("kind") == "rescue" or bool(w.get("free"))
             if not info or not info["live"] or (not rescue and (
                     lane is None or info["game_id"] not in lane.categories)):
                 self._stop_watch("Kanal offline oder Kategorie gewechselt")
@@ -1049,12 +1282,52 @@ class QuestManager(threading.Thread):
                               "resume_at": self.decision.resume_at.isoformat()
                               if self.decision.resume_at else None}
                              if self.decision else None),
+                "alerts": self._alerts(now),
+                "lines": quest.track_lines(self.lanes, self._cfg.get("priority") or [],
+                                           self.selected),
+                "resting": bool(not self.watch and time.monotonic() < self._rest_until),
                 "last_error": self.last_error,
                 "last_refresh_age": (time.monotonic() - self.last_refresh)
                 if self.last_refresh else None,
                 "log": list(self.log)[-30:],
             }
 
+
+    def _alerts(self, now) -> list:
+        """Störungen fürs Banner im Tab: [{"level": "error"|"warn", "text"}]."""
+        out = []
+        err = self.last_error or ""
+        if err and self._error_since and (now - self._error_since) >= timedelta(minutes=10):
+            low = err.lower()
+            if any(x in low for x in ("401", "unauthorized", "oauth", "invalid token")):
+                out.append({"level": "error",
+                            "text": "Twitch lehnt den Login ab – Token des Accounts erneuern. " + err})
+            else:
+                mins = int((now - self._error_since).total_seconds() // 60)
+                out.append({"level": "error", "text": f"Seit {mins} min: {err}"})
+        for v in self._stall_blocks.values():
+            if v["until"] > now:
+                out.append({"level": "warn", "text":
+                            f"{v['name']} zählte auf zwei Kanälen nicht und pausiert bis "
+                            f"{v['until'].astimezone().strftime('%d.%m. %H:%M')}."})
+        w = self.watch
+        if w and not w.get("free") and w.get("kind") != "rescue":
+            idle = (now - w["last_progress_at"]).total_seconds() / 60
+            if idle >= 30:
+                out.append({"level": "warn", "text":
+                            f"Seit {int(idle)} min auf {w['channel']} ohne gezählte Minute."})
+        try:
+            late = [quest.german_name(l.name) for l in self.lanes
+                    if l.enabled and (self._forecast_view(now).get(l.group_id) or {}).get("late")]
+        except Exception:  # noqa: BLE001
+            late = []
+        if late:
+            out.append({"level": "warn", "text":
+                        "Frist in Gefahr: " + ", ".join(sorted(set(late))[:6])})
+        return out
+
+    def sub_advice(self) -> dict:
+        return {"entries": quest.sub_advice(self.campaigns_view(items=False)), "verified": False}
 
     def _lanes_view(self, now) -> list:
         selected = self._selected_for(self.lanes)
@@ -1177,10 +1450,15 @@ class QuestManager(threading.Thread):
                     dates.setdefault(name, ev.ts.replace(tzinfo=timezone.utc).isoformat())
             except Exception:  # noqa: BLE001
                 logger.exception("quest collection dates failed")
+        hist = ((self._history or {}).get("badges") or {})
         for b in badges:
             src = (sources.get(b["set_id"]) or [None])[0]
+            h = hist.get(b["set_id"]) or {}
+            if src is None and h.get("campaign"):
+                src = {"campaign": h["campaign"], "group": h.get("title") or "",
+                       "kind": "", "requirement": h.get("requirement") or ""}
             b["source"] = src
-            b["earned_at"] = dates.get((b.get("title") or "").lower())
+            b["earned_at"] = h.get("at") or dates.get((b.get("title") or "").lower())
             b["selected"] = b["set_id"] == selected
         return {"badges": badges, "missing": sorted(missing.values(), key=lambda m: m["end"] or "9"),
                 "selected": selected}
@@ -1195,7 +1473,7 @@ class QuestManager(threading.Thread):
             data = quest.forecast(self.lanes, now, datetime.now(), cfg.get("priority") or [],
                                   cfg.get("order") or [], int(cfg.get("daily_minutes") or 0),
                                   quest.parse_quiet(cfg.get("quiet") or ""), self._used_today(),
-                                  self.blocked)
+                                  self.blocked, fresh_first=bool(cfg.get("fresh_first")))
         except Exception:  # noqa: BLE001
             logger.exception("quest forecast failed")
             data = {}

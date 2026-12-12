@@ -51,6 +51,14 @@ QUIET_KEY = "QUEST_QUIET"                  # Ruhezeit "HH:MM-HH:MM" (leer = kein
 ORDER_KEY = "QUEST_ORDER"                  # JSON-Liste Kampagnen-IDs: Reihenfolge von Hand
 STREAK_RESCUE_KEY = "QUEST_STREAK_RESCUE"  # ausgesetzte Watch-Streaks retten
 USAGE_KEY = "QUEST_DAY_USAGE"              # {"date": "YYYY-MM-DD", "minutes": n}
+HUMANIZE_KEY = "QUEST_HUMANIZE"            # Sitzungen nicht auf die Minute beenden, Pausen
+PRECHECK_KEY = "QUEST_PRECHECK"            # vor dem Schauen prüfen, ob der Kanal zählt
+BUNDLE_KEY = "QUEST_BUNDLE"                # Kanal wählen, in dem mehrere Kampagnen zählen
+FRESH_FIRST_KEY = "QUEST_FRESH_FIRST"      # Mehrtages-Belohnungen zuerst (Fenster sofort neu)
+STREAK_CHANNELS_KEY = "QUEST_STREAK_CHANNELS"  # Kanäle mit Watch-Streak bevorzugen
+STATE_KEY = "QUEST_STATE"                  # Sperren/Stillstände (übersteht Neustarts)
+HISTORY_KEY = "QUEST_HISTORY"              # wann welches Abzeichen/Emote dazukam
+JUST_CHATTING = "509658"
 
 DEFAULT_ACCOUNT = "patriQcs"
 DEFAULT_MAX_MINUTES = 35
@@ -189,6 +197,11 @@ def get_config(session: Session) -> dict:
                   is not None else DEFAULT_QUIET) or "",
         "order": _raw_list(session, ORDER_KEY),
         "streak_rescue": _flag(session, STREAK_RESCUE_KEY, True),
+        "humanize": _flag(session, HUMANIZE_KEY, True),
+        "precheck": _flag(session, PRECHECK_KEY, True),
+        "bundle": _flag(session, BUNDLE_KEY, True),
+        "fresh_first": _flag(session, FRESH_FIRST_KEY, True),
+        "streak_channels": _flag(session, STREAK_CHANNELS_KEY, True),
     }
 
 
@@ -568,6 +581,7 @@ def _describe_group(camp: dict, g: dict) -> dict:
         "categories": [c.get("displayName") or "" for c in cats[:3]],
         "category_count": len(cats),
         "category_ids": sorted(str(c["id"]) for c in cats),
+        "category_map": {str(c["id"]): c.get("displayName") or "" for c in cats},
         "channel_bound": bool(pc.get("channels")),
         "track": g.get("track") or "", "lane": g.get("lane") or "",
         "needs_selection": bool(g.get("track")) and not pc.get("isAutoProgressable"),
@@ -936,9 +950,47 @@ def pause_until(local: datetime, quiet, daily_limit: int, used_today: int):
 
 
 # ---------------------------------------------------------------- Zeitplan
+def sub_advice(views: list) -> list:
+    """Sub-Ratgeber (#5): in welcher Kategorie ein Sub die meisten offenen Sub-
+    Belohnungen zugleich bedient. `views` = Kampagnen aus campaigns_view().
+    Ob Twitch einen Sub wirklich mehrfach anrechnet, ist nicht gemessen."""
+    by_set = {}
+    for c in views:
+        if c.get("upcoming"):
+            continue
+        cheapest = {}
+        for g in c.get("groups") or []:
+            if g.get("kind") != "sub" or g.get("state") != "sub":
+                continue
+            k = g.get("name")
+            if k not in cheapest or g.get("subs", 0) < cheapest[k].get("subs", 0):
+                cheapest[k] = g
+        for g in cheapest.values():
+            cmap = g.get("category_map") or {}
+            rew = {"campaign": c.get("name"), "name": g.get("name_de") or g.get("name"),
+                   "subs": g.get("subs") or 1, "thumbnail": g.get("thumbnail") or "",
+                   "channel_bound": bool(g.get("channel_bound")), "end": c.get("end")}
+            for cid, cname in cmap.items():
+                e = by_set.setdefault(cid, {"name": cname, "rewards": []})
+                e["rewards"].append(rew)
+    merged = {}
+    for cid, e in by_set.items():
+        key = tuple(sorted((r["campaign"], r["name"]) for r in e["rewards"]))
+        m = merged.setdefault(key, {"categories": [], "rewards": e["rewards"]})
+        m["categories"].append(e["name"])
+    out = []
+    for m in merged.values():
+        m["categories"].sort()
+        m["count"] = len(m["rewards"])
+        m["subs"] = max(r["subs"] for r in m["rewards"])
+        out.append(m)
+    out.sort(key=lambda m: (-m["count"], m["subs"], m["categories"][0] if m["categories"] else ""))
+    return out
+
+
 def forecast(lanes: list, now: datetime, local: datetime, priority: list, order: list,
              daily_limit: int, quiet, used_today: int, blocked: "dict | None" = None,
-             step: int = 5, horizon_days: int = 45) -> dict:
+             step: int = 5, horizon_days: int = 45, fresh_first: bool = False) -> dict:
     """Spielt den Planer in 5-Minuten-Schritten vor: group_id -> {"eta", "late",
     "minutes_left"}. Berücksichtigt 24-h-Fenster, Reihenfolge, Tageslimit und
     Ruhezeit; nur ein Kanal gleichzeitig. Kampagnen ohne Lane-Auswahl mit denselben
@@ -969,14 +1021,14 @@ def forecast(lanes: list, now: datetime, local: datetime, priority: list, order:
             for l in sim:              # abgelaufene Fenster zurücksetzen
                 if l.window_end is not None and t >= l.window_end:
                     l.minutes, l.window_end = 0, None
-            d = plan(sim, selected, t, priority, blocked, order)
+            d = plan(sim, selected, t, priority, blocked, order, fresh_first)
             if d.action == "watch":
                 lane = d.lane
                 selected = lane.lane or selected
                 together = [lane]
                 for o in sorted(sim, key=lambda l: (-l.grants, -l.minutes, l.name)):
                     if (o is lane or not (o.trackless and lane.trackless)
-                            or o.categories != lane.categories
+                            or not (set(o.categories) & set(lane.categories))
                             or ready_at(o, t) is None or ready_at(o, t) > t):
                         continue
                     if any(twins(x, o) for x in together):
@@ -1062,17 +1114,77 @@ def counting_twin(lane: Lane, lanes: list, seen: dict):
     return None
 
 
-def campaign_rank(lane: Lane, order: "list | None"):
+URGENT_HOURS = 48
+
+
+def campaign_rank(lane: Lane, order: "list | None", now: "datetime | None" = None,
+                  fresh_first: bool = False):
     """Sortierschlüssel einer Kampagne: Platz in der Reihenfolge von Hand, sonst
-    hinter allen gereihten nach Frist."""
+    hinter allen gereihten nach Frist.
+
+    fresh_first: Mehrtages-Belohnungen kommen vor einmaligen, weil bei ihnen jede
+    Stunde Verzug das Fertig-Datum um dieselbe Stunde schiebt (rollierende 24-h-
+    Fenster). Ausnahme: was in den nächsten 48 h endet, geht vor."""
     far = datetime.max.replace(tzinfo=timezone.utc)
     order = order or []
     pos = order.index(lane.campaign_id) if lane.campaign_id in order else len(order)
-    return (pos, lane.campaign_end or far)
+    cls = 0
+    if fresh_first and now is not None:
+        end = lane.campaign_end
+        if end is not None and end - now <= timedelta(hours=URGENT_HOURS):
+            cls = 0
+        else:
+            cls = 1 if lane.repeat_times > 1 else 2
+    return (pos, cls, lane.campaign_end or far)
+
+
+def line_days_left(lanes: list) -> dict:
+    """Lane-ID -> noch fehlende Tage der ganzen Linie (Pliprin + Impoleon)."""
+    out = {}
+    for l in lanes:
+        if l.lane and not lane_done(l):
+            out[l.lane] = out.get(l.lane, 0) + max(0, l.repeat_times - l.grants)
+    return out
+
+
+def track_lines(lanes: list, priority: list, selected: "dict | None" = None) -> list:
+    """Linien eines Tracks in der Reihenfolge, in der sie drankommen (#7):
+    von Hand gereihte zuerst, sonst begonnene vor neuen, kürzere vor längeren."""
+    selected = selected or {}
+    left = line_days_left(lanes)
+    lines = {}
+    for l in lanes:
+        if not l.lane or l.trackless:
+            continue
+        e = lines.setdefault(l.lane, {"lane": l.lane, "track": l.track, "names": [],
+                                      "names_de": [], "grants": 0, "minutes": 0,
+                                      "rank": len(priority), "locked": True, "done": True,
+                                      "campaign": l.campaign_name})
+        e["names"].append(l.name)
+        e["names_de"].append(german_name(l.name))
+        e["rank"] = min(e["rank"], _priority_rank(l, priority))
+        if not lane_done(l):
+            e["done"] = False
+            e["grants"] = max(e["grants"], l.grants)
+            e["minutes"] = max(e["minutes"], l.minutes)
+            if not l.locked and l.preconditions_met:
+                e["locked"] = False
+    out = []
+    for e in lines.values():
+        if e["done"]:
+            continue
+        e["days_left"] = left.get(e["lane"], 0)
+        e["selected"] = selected.get(e["track"]) == e["lane"]
+        e["manual"] = e["rank"] < len(priority)
+        out.append(e)
+    out.sort(key=lambda e: (e["rank"], e["locked"], -e["grants"], -e["minutes"],
+                            e["days_left"], e["names"][0]))
+    return out
 
 
 def plan(lanes: list, selected_lane, now: datetime, priority: list,
-         blocked: "dict | None" = None, order: "list | None" = None) -> Decision:
+         blocked: "dict | None" = None, order: "list | None" = None,
+         fresh_first: bool = False) -> Decision:
     """Nächste Aktion: weiter auf der gewählten Lane, umschalten, warten, fertig."""
     blocked = blocked or {}
     open_lanes = []
@@ -1095,16 +1207,20 @@ def plan(lanes: list, selected_lane, now: datetime, priority: list,
                         reason="alle Lanes für heute voll")
     # Reihenfolge von Hand zuerst, sonst die Kampagne mit der frühesten Frist
     # (GTA VI endet vor Pokémon); innerhalb einer Kampagne gilt die bisherige Reihenfolge.
-    best_rank = min(campaign_rank(l, order) for l in open_lanes)
-    open_lanes = [l for l in open_lanes if campaign_rank(l, order) == best_rank]
+    best_rank = min(campaign_rank(l, order, now, fresh_first) for l in open_lanes)
+    open_lanes = [l for l in open_lanes
+                  if campaign_rank(l, order, now, fresh_first) == best_rank]
+    left = line_days_left(lanes)
     # Angefangene (ausgewählte) Lane nicht wechseln, solange sie heute noch zählt.
     for lane in open_lanes:
         if selected_lane and lane.lane == selected_lane:
             return Decision("watch", lane=lane, switch=False,
                             reason="gewählte Lane braucht heute noch Minuten")
     # Sonst: Priorität, dann die mit den meisten Tagen, dann mit den meisten Minuten.
+    # Bei Gleichstand die kürzere Linie: so sind die meisten Abzeichen früh sicher.
     best = sorted(open_lanes, key=lambda l: (_priority_rank(l, priority),
-                                             -l.grants, -l.minutes, l.name))[0]
+                                             -l.grants, -l.minutes,
+                                             left.get(l.lane, 0), l.name))[0]
     if best.trackless:
         return Decision("watch", lane=best, switch=False,
                         reason="Kampagne ohne Lane-Auswahl braucht heute noch Minuten")
@@ -1113,8 +1229,34 @@ def plan(lanes: list, selected_lane, now: datetime, priority: list,
 
 
 # ---------------------------------------------------------------- channel pick
+def bundle_score(game_id, lane: Lane, open_lanes: list,
+                 selected: "set | None" = None) -> int:
+    """Wie viele weitere offene Belohnungen in dieser Kategorie gleichzeitig
+    mitzählen. Zwillinge zählen einfach; Linien nur, wenn sie gerade gewählt sind."""
+    selected = selected or set()
+    gid, seen = str(game_id), []
+    for o in open_lanes:
+        if o is lane or twins(lane, o) or gid not in o.categories:
+            continue
+        if not o.trackless and o.lane not in selected:
+            continue
+        if o.campaign_id == lane.campaign_id and not lane.trackless:
+            continue
+        if any(twins(x, o) for x in seen):
+            continue
+        seen.append(o)
+    return len(seen)
+
+
+def rank_categories(lane: Lane, open_lanes: list, selected: "set | None" = None) -> list:
+    """Kategorien der Lane, beste zuerst: wo am meisten mitzählt, dann Just Chatting."""
+    return sorted(lane.categories,
+                  key=lambda c: (-bundle_score(c, lane, open_lanes, selected),
+                                 c != JUST_CHATTING, c))
+
+
 def pick_channel(pool: list, live: dict, categories: set, current,
-                 exclude: "set | None" = None):
+                 exclude: "set | None" = None, score=None):
     """live: login -> (game_id, is_live). Bleibt beim aktuellen Kanal, solange
     er live und in einer zählenden Kategorie ist; sonst erster passender im Pool.
     exclude: Kanäle, die zuletzt nicht gezählt haben (werden übersprungen)."""
@@ -1126,10 +1268,13 @@ def pick_channel(pool: list, live: dict, categories: set, current,
         return bool(info and info[1] and str(info[0]) in categories)
     if current and ok(current):
         return current
-    for login in pool:
-        if ok(login):
-            return login
-    return None
+    good = [login for login in pool if ok(login)]
+    if not good:
+        return None
+    if score is None:
+        return good[0]
+    # höchste Wertung gewinnt, bei Gleichstand die Reihenfolge im Pool
+    return max(good, key=lambda login: (score(login), -good.index(login)))
 
 
 # ---------------------------------------------------------------- payload

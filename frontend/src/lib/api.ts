@@ -287,6 +287,24 @@ export interface QuestConfig {
   quiet: string;
   order: string[];
   streak_rescue: boolean;
+  humanize: boolean;
+  precheck: boolean;
+  bundle: boolean;
+  fresh_first: boolean;
+  streak_channels: boolean;
+}
+
+export interface QuestLine {
+  lane: string; track: string; names: string[]; names_de: string[]; campaign: string;
+  grants: number; minutes: number; days_left: number; locked: boolean; selected: boolean; manual: boolean;
+}
+
+export interface QuestSubAdvice {
+  verified: boolean;
+  entries: {
+    categories: string[]; count: number; subs: number;
+    rewards: { campaign: string; name: string; subs: number; thumbnail: string; channel_bound: boolean; end: string | null }[];
+  }[];
 }
 
 export type QuestRewardType = "badge" | "emote" | "chest" | "code" | "item" | "other";
@@ -440,7 +458,7 @@ export interface QuestStatus {
   badges: QuestBadge[];
   emotes: {
     name: string;
-    pool: { token: string; tier: string; owned: boolean; image: string }[];
+    pool: { token: string; tier: string; owned: boolean; image: string; earned_at?: string | null }[];
     chests: { free: number; paid: number; ftue: number };
   } | null;
   watch: {
@@ -463,6 +481,9 @@ export interface QuestStatus {
   pause: { until: string; reason: string } | null;
   usage: { minutes: number; limit: number };
   decision: { action: string; reason: string; lane: string | null; resume_at: string | null } | null;
+  alerts?: { level: "error" | "warn"; text: string }[];
+  lines?: QuestLine[];
+  resting?: boolean;
   last_error: string;
   last_refresh_age: number | null;
   log: string[];
@@ -616,6 +637,9 @@ export const api = {
   getQuestCampaigns: (items: boolean) =>
     req<QuestCampaign[]>(`/api/quest/campaigns${items ? "?items=1" : ""}`),
   getQuestCollection: () => req<QuestCollection>("/api/quest/collection"),
+  getQuestSubs: () => req<QuestSubAdvice>("/api/quest/subs"),
+  questLines: (ids: string[]) =>
+    req<{ ok: boolean }>("/api/quest/lines", { method: "PUT", body: JSON.stringify({ ids }) }),
   questOrder: (ids: string[]) =>
     req<{ ok: boolean }>("/api/quest/order", { method: "PUT", body: JSON.stringify({ ids }) }),
   questBadge: (set_id: string) =>

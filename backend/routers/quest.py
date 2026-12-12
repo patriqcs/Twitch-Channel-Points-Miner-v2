@@ -29,6 +29,11 @@ class QuestConfig(BaseModel):
     daily_minutes: int | None = None
     quiet: str | None = None
     streak_rescue: bool | None = None
+    humanize: bool | None = None
+    precheck: bool | None = None
+    bundle: bool | None = None
+    fresh_first: bool | None = None
+    streak_channels: bool | None = None
 
 
 class OrderBody(BaseModel):
@@ -90,6 +95,12 @@ def put_config(body: QuestConfig, session: Session = Depends(get_session)):
         quest.set_setting(session, quest.QUIET_KEY, q)
     if body.streak_rescue is not None:
         quest.set_setting(session, quest.STREAK_RESCUE_KEY, "1" if body.streak_rescue else "0")
+    for field, key in (("humanize", quest.HUMANIZE_KEY), ("precheck", quest.PRECHECK_KEY),
+                       ("bundle", quest.BUNDLE_KEY), ("fresh_first", quest.FRESH_FIRST_KEY),
+                       ("streak_channels", quest.STREAK_CHANNELS_KEY)):
+        v = getattr(body, field)
+        if v is not None:
+            quest.set_setting(session, key, "1" if v else "0")
     session.commit()
     quest_manager.poke()
     return quest.get_config(session)
@@ -119,6 +130,22 @@ def put_order(body: OrderBody, session: Session = Depends(get_session)):
     session.commit()
     quest_manager.poke()
     return {"ok": True, "order": ids}
+
+
+@router.get("/subs")
+def get_subs():
+    """Sub-Ratgeber: wo ein Sub die meisten offenen Sub-Belohnungen bedient."""
+    return quest_manager.sub_advice()
+
+
+@router.put("/lines")
+def put_lines(body: OrderBody, session: Session = Depends(get_session)):
+    """Reihenfolge der Entwicklungs-Linien von Hand (Namen; leer = automatisch)."""
+    names = [n.strip() for n in body.ids if n and n.strip()]
+    quest.set_setting(session, quest.PRIORITY_KEY, ", ".join(names))
+    session.commit()
+    quest_manager.poke()
+    return {"ok": True, "priority": names}
 
 
 @router.get("/collection")

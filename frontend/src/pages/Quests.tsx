@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api, type QuestCampaign, type QuestCollection, type QuestConfig, type QuestGroup, type QuestRewardType,
-  type QuestStatus, type QuestStreak,
+  type QuestLine, type QuestStatus, type QuestStreak, type QuestSubAdvice,
 } from "@/lib/api";
 import { Button, Card, Input, Textarea } from "@/components/ui";
 import { cn } from "@/lib/utils";
@@ -381,7 +381,7 @@ function EmoteCard({
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
         {emotes.pool.map((e) => (
-          <div key={e.token} className="flex w-[4.75rem] flex-col items-center text-center" title={`${e.token} · ${TIER_LABEL[e.tier] ?? e.tier}`}>
+          <div key={e.token} className="flex w-[4.75rem] flex-col items-center text-center" title={`${e.token} · ${TIER_LABEL[e.tier] ?? e.tier}${e.earned_at ? ` · erhalten ${fmtTime(e.earned_at)}` : ""}`}>
             <img
               src={e.image}
               alt={e.token}
@@ -392,6 +392,120 @@ function EmoteCard({
           </div>
         ))}
       </div>
+    </Card>
+  );
+}
+
+// Störungen: was ohne Blick in den Verlauf auffallen soll.
+function AlertBanner({ alerts }: { alerts: NonNullable<QuestStatus["alerts"]> }) {
+  if (alerts.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {alerts.map((a, i) => (
+        <div
+          key={i}
+          role="alert"
+          className={cn(
+            "rounded-lg border px-3 py-2 text-sm",
+            a.level === "error" ? "border-rose-500/50 bg-rose-500/10 text-rose-200" : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+          )}
+        >
+          {a.level === "error" ? "⛔ " : "⚠ "}
+          {a.text}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// Entwicklungs-Linien: Reihenfolge automatisch, per Pfeil von Hand änderbar.
+function LinesCard({ lines, onOrder }: { lines: QuestLine[]; onOrder: (names: string[]) => void }) {
+  if (lines.length < 2) return null;
+  const manual = lines.some((l) => l.manual);
+  const move = (i: number, by: number) => {
+    const next = lines.slice();
+    const [x] = next.splice(i, 1);
+    next.splice(i + by, 0, x);
+    onOrder(next.map((l) => l.names[0]));
+  };
+  return (
+    <Card>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="font-medium">Reihenfolge der Entwicklungen</div>
+        <div className="text-xs text-zinc-500">
+          {manual ? "von Hand" : "automatisch: begonnene zuerst, dann die kürzeste Linie"}
+          {manual && (
+            <button className="ml-2 text-zinc-300 underline" onClick={() => onOrder([])}>zurück auf automatisch</button>
+          )}
+        </div>
+      </div>
+      <p className="mt-1 text-xs text-zinc-500">
+        Jede Linie braucht 20 Minuten an 3 Tagen je Stufe. Pro Tag kommen alle offenen Linien nacheinander dran; die Reihenfolge entscheidet, was bei knappem Tageslimit zuerst fertig wird.
+      </p>
+      <div className="mt-2 divide-y divide-zinc-800">
+        {lines.map((l, i) => (
+          <div key={l.lane} className="flex items-center gap-3 py-2 text-sm">
+            <span className="w-5 text-right text-zinc-500">{i + 1}</span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate">{l.names_de.join(" → ")}</div>
+              <div className="text-xs text-zinc-500">
+                noch {l.days_left} Tag{l.days_left === 1 ? "" : "e"}
+                {l.selected && " · gerade gewählt"}
+                {l.locked && " · wartet auf die Vorstufe"}
+              </div>
+            </div>
+            <div className="flex gap-1">
+              <Button size="sm" disabled={i === 0} onClick={() => move(i, -1)} aria-label={`${l.names_de[0]} nach oben`}>↑</Button>
+              <Button size="sm" disabled={i === lines.length - 1} onClick={() => move(i, 1)} aria-label={`${l.names_de[0]} nach unten`}>↓</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+// Sub-Ratgeber: wo ein Sub die meisten offenen Sub-Belohnungen bedient.
+function SubAdviceCard() {
+  const { data } = useQuery<QuestSubAdvice>({ queryKey: ["quest-subs"], queryFn: api.getQuestSubs, refetchInterval: 120000 });
+  const [all, setAll] = useState(false);
+  const entries = data?.entries ?? [];
+  if (entries.length === 0) return null;
+  const shown = all ? entries : entries.slice(0, 3);
+  return (
+    <Card>
+      <div className="font-medium">Sub-Ratgeber</div>
+      <p className="mt-1 text-xs text-zinc-500">
+        Wo ein Sub die meisten offenen Sub-Belohnungen bedient, beste Kategorie zuerst. Ob Twitch einen Sub für mehrere Kampagnen zugleich anrechnet, ist noch nicht gemessen; der Kanal muss an der Kampagne teilnehmen.
+      </p>
+      <div className="mt-2 divide-y divide-zinc-800">
+        {shown.map((e, i) => (
+          <div key={i} className="py-2 text-sm">
+            <div>
+              <span className="font-medium">{e.categories.slice(0, 3).join(", ")}</span>
+              {e.categories.length > 3 && <span className="text-zinc-500"> +{e.categories.length - 3} weitere</span>}
+              <span className="ml-2 text-xs text-zinc-400">
+                {e.count} Belohnung{e.count === 1 ? "" : "en"} · {e.subs} Sub{e.subs === 1 ? "" : "s"}
+              </span>
+            </div>
+            <div className="mt-1 flex flex-wrap gap-2">
+              {e.rewards.map((r, j) => (
+                <span key={j} className="flex items-center gap-1.5 rounded bg-zinc-800/60 px-2 py-1 text-xs text-zinc-300">
+                  {r.thumbnail && <img src={r.thumbnail} alt="" className="h-5 w-5 rounded object-contain" loading="lazy" />}
+                  {r.name}
+                  {r.subs > 1 && <span className="text-zinc-500">({r.subs} Subs)</span>}
+                  {r.channel_bound && <span className="text-amber-300">nur bestimmte Kanäle</span>}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      {entries.length > 3 && (
+        <button className="mt-2 text-xs text-zinc-300 underline" onClick={() => setAll(!all)}>
+          {all ? "weniger zeigen" : `alle ${entries.length} zeigen`}
+        </button>
+      )}
     </Card>
   );
 }
@@ -638,7 +752,6 @@ export default function Quests() {
     try {
       const saved = await api.putQuestConfig({
         account: cfg.account,
-        priority_raw: cfg.priority_raw,
         pool_raw: cfg.pool_raw,
         max_minutes: cfg.max_minutes,
         stall_minutes: cfg.stall_minutes,
@@ -720,6 +833,7 @@ export default function Quests() {
     else if (watch) headline = `👀 schaut ${watch.channel} (${watch.game ?? "?"}) für ${watch.lane_name_de} · ${watch.minutes_logged ?? watch.beacons} min gemeldet · ${Math.round((watch.bytes_kb ?? 0) / 1024)} MB`;
     else if (d?.action === "idle") headline = `🌙 Pause – für heute alles voll, weiter ${fmtIn(d.resume_at, now)} (${fmtTime(d.resume_at)})`;
     else if (d?.action === "done") headline = "🏁 Nichts offen – alles Erreichbare ist freigeschaltet";
+    else if (d?.action === "watch" && status?.resting) headline = "☕ kurze Pause zwischen zwei Sitzungen…";
     else if (d?.action === "watch") headline = "🔎 prüft den Stand und sucht einen Live-Kanal in einer zählenden Kategorie…";
     else headline = "⏳ lade Fortschritt…";
   }
@@ -770,6 +884,8 @@ export default function Quests() {
         </div>
       </Card>
 
+      <AlertBanner alerts={status?.alerts ?? []} />
+
       <div className="flex flex-wrap gap-1 border-b border-zinc-800">
         {TABS.map((t) => (
           <button
@@ -802,6 +918,14 @@ export default function Quests() {
             <button className={chip(kinds.has("sub"))} onClick={() => setKinds(toggleIn(kinds, "sub"))}>Subs</button>
             <Input className="h-8" style={{ width: "17rem" }} placeholder="Suche: Kampagne, Spiel, Belohnung" value={search} onChange={(e) => setSearch(e.target.value)} />
           </div>
+
+          <LinesCard
+            lines={status?.lines ?? []}
+            onOrder={(names) =>
+              act(() => api.questLines(names), names.length ? "✅ Reihenfolge der Entwicklungen gespeichert" : "✅ Entwicklungen wieder automatisch")
+            }
+          />
+          {kinds.has("sub") && <SubAdviceCard />}
 
           {!campaigns && cfg.enabled && <Card className="text-sm text-zinc-400">Kampagnenliste wird geladen…</Card>}
           {campaigns && campaigns.length === 0 && (
@@ -941,6 +1065,35 @@ export default function Quests() {
           </Card>
 
           <Card>
+            <div className="font-medium">Automatik</div>
+            <p className="mt-1 text-xs text-zinc-500">Alles ist auf die empfohlene Einstellung gestellt; abschalten nur, wenn etwas stört.</p>
+            <div className="mt-2 divide-y divide-zinc-800">
+              {(
+                [
+                  ["humanize", "Natürliches Schauverhalten", "Sitzungen enden nicht auf die Minute, dazwischen kurze Pausen. Kostet einige Minuten vom Tageslimit."],
+                  ["precheck", "Kanal vorab prüfen", "Vor dem Schauen fragen, ob der Kanal die Kampagne führt. Spart Minuten bei Kanälen, die nicht zählen."],
+                  ["bundle", "Kampagnen bündeln", "Den Kanal nehmen, in dem die meisten offenen Belohnungen gleichzeitig zählen, und nach einem Tagesziel im selben Kanal weiterschauen."],
+                  ["fresh_first", "Mehrtages-Belohnungen zuerst", "Sobald ein 24-Stunden-Fenster frei ist, kommt diese Belohnung vor einmaligen dran. Ausnahme: Fristen unter 48 Stunden. Die Reihenfolge von Hand geht immer vor."],
+                  ["streak_channels", "Kanäle mit Watch-Streak bevorzugen", "Bei gleicher Eignung einen Kanal nehmen, in dem ein Streak läuft."],
+                ] as const
+              ).map(([key, title, hint]) => (
+                <label key={key} className="flex items-start justify-between gap-4 py-2 text-sm">
+                  <span>
+                    <span className="block">{title}</span>
+                    <span className="block text-xs text-zinc-500">{hint}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    checked={cfg[key]}
+                    onChange={(e) => patch({ [key]: e.target.checked }, e.target.checked ? `✅ ${title}: an` : `🛑 ${title}: aus`)}
+                  />
+                </label>
+              ))}
+            </div>
+          </Card>
+
+          <Card>
             <div className="mb-3 font-medium">Grenzen und Modul</div>
             <div className="grid gap-3 md:grid-cols-2">
               <div className="grid grid-cols-2 gap-3">
@@ -968,10 +1121,9 @@ export default function Quests() {
                 </label>
               </div>
               <div />
-              <label className="text-sm">
-                <div className="mb-1 text-zinc-400">Reihenfolge innerhalb einer Pokémon-Kampagne (eine pro Zeile; leer = angefangene zuerst)</div>
-                <Textarea rows={4} value={cfg.priority_raw} onChange={(e) => set("priority_raw", e.target.value)} placeholder={"Pliprin\nImpoleon"} />
-              </label>
+              <div className="text-sm text-zinc-500">
+                Die Reihenfolge der Entwicklungen stellst du im Reiter „Kampagnen“ per Pfeil ein; ohne Eingriff wählt das Modul sie selbst.
+              </div>
               <label className="text-sm">
                 <div className="mb-1 text-zinc-400">Kanal-Pool (leer = Tarn-Kanal-Pool); genommen wird der erste Live-Kanal in einer zählenden Kategorie</div>
                 <Textarea rows={4} value={cfg.pool_raw} onChange={(e) => set("pool_raw", e.target.value)} placeholder={"krokoboss\nmontanablack88"} />
