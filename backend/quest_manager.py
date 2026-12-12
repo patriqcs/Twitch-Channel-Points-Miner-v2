@@ -227,6 +227,23 @@ class QuestManager(threading.Thread):
             if lane is None:
                 self._stop_watch("Reward-Gruppe verschwunden")
             else:
+                seen = self.watch.setdefault("seen", {})
+                twin = (None if lane.minutes > self.watch["last_minutes"]
+                        else quest.counting_twin(lane, self.lanes, seen))
+                for o in self.lanes:
+                    if quest.twins(lane, o):
+                        seen[o.group_id] = o.minutes
+                if twin is not None and twin.enabled:
+                    # Twitch zählt von mehreren gleichen Belohnungen nur eine zurzeit und
+                    # sucht sie selbst aus -> der Sitzung die zählende zuordnen, statt
+                    # Stillstand zu melden.
+                    self._log(f"{quest.german_name(twin.name)}: Twitch zählt gerade ein anderes "
+                              f"Exemplar ({twin.minutes}/{twin.required_minutes} min) – Sitzung umgehängt")
+                    self.watch.update(lane=twin.lane, key=twin.key, group_id=twin.group_id,
+                                      start_minutes=max(0, twin.minutes - 1),
+                                      start_grants=twin.grants, last_minutes=twin.minutes,
+                                      last_progress_at=now)
+                    lane = twin
                 if lane.minutes > self.watch["last_minutes"]:
                     self.watch["last_minutes"] = lane.minutes
                     self.watch["last_progress_at"] = now

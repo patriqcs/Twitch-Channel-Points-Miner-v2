@@ -973,9 +973,15 @@ def forecast(lanes: list, now: datetime, local: datetime, priority: list, order:
             if d.action == "watch":
                 lane = d.lane
                 selected = lane.lane or selected
-                together = [lane] + [o for o in sim if o is not lane and o.trackless
-                                     and lane.trackless and o.categories == lane.categories
-                                     and ready_at(o, t) is not None and ready_at(o, t) <= t]
+                together = [lane]
+                for o in sorted(sim, key=lambda l: (-l.grants, -l.minutes, l.name)):
+                    if (o is lane or not (o.trackless and lane.trackless)
+                            or o.categories != lane.categories
+                            or ready_at(o, t) is None or ready_at(o, t) > t):
+                        continue
+                    if any(twins(x, o) for x in together):
+                        continue           # gleichartige Bälle zählen nacheinander
+                    together.append(o)
                 used += step
                 for l in together:
                     if l.window_end is None:
@@ -1037,6 +1043,23 @@ def _priority_rank(lane: Lane, priority: list) -> int:
         if p and (p == n or p == de or p in n or p in de):
             return i
     return len(priority)
+
+
+def twins(lane: Lane, other: Lane) -> bool:
+    """Gleichartige Belohnung derselben Kampagne (drei „Great Ball“ nach drei Subs).
+    Twitch zählt davon immer nur eine zurzeit, die anderen stehen so lange bei 0."""
+    return (other is not lane and lane.trackless and other.trackless
+            and other.campaign_id == lane.campaign_id and other.name == lane.name
+            and other.required_minutes == lane.required_minutes)
+
+
+def counting_twin(lane: Lane, lanes: list, seen: dict):
+    """Der Zwilling von `lane`, dessen Minuten seit `seen` (group_id -> Minuten)
+    gestiegen sind: Twitch zählt gerade ihn statt der geschauten Lane."""
+    for o in lanes:
+        if twins(lane, o) and o.minutes > seen.get(o.group_id, o.minutes):
+            return o
+    return None
 
 
 def campaign_rank(lane: Lane, order: "list | None"):

@@ -795,3 +795,33 @@ def test_streaks_sorted_and_rescue_candidate():
     assert [s["name"] for s in st] == ["B", "C", "A"]
     assert quest.streak_to_rescue(st)["login"] == "c"          # B ist nicht live
     assert quest.streak_to_rescue(st, tried={"3"}) is None
+
+
+def _balls():
+    """Drei gleiche Bälle einer Kampagne ohne Lane-Auswahl (nach drei Subs)."""
+    lanes = quest.parse_campaigns(_inventory([_group("A", "x"), _group("B", "y"),
+                                              _group("C", "z")]), now=NOW)
+    for l in lanes:
+        l.name, l.lane = "Great Ball", ""
+    assert all(l.trackless for l in lanes)
+    return lanes
+
+
+def test_counting_twin_finds_the_copy_twitch_is_counting():
+    a, b, c = _balls()
+    seen = {l.group_id: 0 for l in (a, b, c)}
+    assert quest.counting_twin(a, [a, b, c], seen) is None
+    c.minutes = 3
+    assert quest.counting_twin(a, [a, b, c], seen) is c
+    other = _balls()[1]
+    other.campaign_id, other.minutes = "andere", 5
+    assert quest.counting_twin(a, [a, other], {other.group_id: 0}) is None
+
+
+def test_forecast_counts_identical_rewards_one_after_another():
+    lanes = _balls()
+    f = quest.forecast(lanes, NOW, datetime(2026, 11, 4, 21, 0), [], [], 0, None, 0)
+    etas = sorted(datetime.fromisoformat(v["eta"]) for v in f.values())
+    # je Tag 3 x 20 min nacheinander: der letzte Ball ist 40 min nach dem ersten fertig
+    assert timedelta(minutes=35) <= etas[2] - etas[0] <= timedelta(minutes=45)
+    assert timedelta(days=2) < etas[2] - NOW < timedelta(days=2, hours=2)
