@@ -286,6 +286,11 @@ class QuestManager(threading.Thread):
                 extra = cp.get("channelDropCampaignsProgress") or None
             except Exception as e:  # noqa: BLE001
                 logger.debug("channel progress failed: %s", e)
+        if extra:
+            # Nicht jede begonnene Kampagne erscheint im Inventar (RuneScape zählte
+            # am 12.12. Minuten, stand aber nie drin). Der Kanal-Fortschritt des
+            # geschauten Kanals ist dann die einzige Quelle für den laufenden Stand.
+            self._avail.update(quest.parse_availability(extra))
         cfg = self._cfg
         inv = ((data.get("currentUser") or {}).get("inventory") or {})
         inventory_ids = {c.get("id") for c in
@@ -357,9 +362,11 @@ class QuestManager(threading.Thread):
             self._log(f"Neue Kampagne: {c['name']} ({c['game'] or c['brand'] or 'Twitch'}) — {hint}",
                       event=True)
         with self._lock:
+            first = not self.discovered
             self.discovered = found
         self._probe_due = {}            # echten Stand neu prüfen
-        if fresh:
+        if fresh or first:
+            # Auch nach einem Neustart (nichts „neu") sofort die Seed-Lanes bilden.
             self.last_refresh = 0.0
 
     # ------------------------------------------------------------ echter Stand

@@ -699,3 +699,13 @@ def test_parse_legendary_counts_chests_and_sorts_pool_by_rarity():
     assert out["pool"][0]["owned"] and "e1" in out["pool"][0]["image"]
     assert out["chests"] == {"free": 1, "paid": 7, "ftue": 0}
     assert quest.parse_legendary({"legendaryEmoteSeason": None}) is None
+
+
+def test_seed_lane_takes_live_minutes_from_channel_progress():
+    # Kampagne zählt, taucht aber nie im Inventar auf -> Stand kommt aus dem Kanal-Fortschritt.
+    empty = {"currentUser": {"inventory": {"viewerRewardDropCampaignsInProgress": []}}}
+    seeds = [_listed("camp-rs", "Return to RuneScape", [_gta_group()])]
+    live = _gta_group(minutes=9)
+    lanes = quest.parse_campaigns(empty, now=NOW, seeds=seeds)
+    quest.apply_availability(lanes, quest.parse_availability([{"id": "camp-rs", "rewardGroups": [live]}]))
+    assert lanes[0].seed and lanes[0].checked and lanes[0].minutes == 9
