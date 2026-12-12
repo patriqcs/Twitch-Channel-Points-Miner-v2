@@ -709,3 +709,89 @@ def test_seed_lane_takes_live_minutes_from_channel_progress():
     lanes = quest.parse_campaigns(empty, now=NOW, seeds=seeds)
     quest.apply_availability(lanes, quest.parse_availability([{"id": "camp-rs", "rewardGroups": [live]}]))
     assert lanes[0].seed and lanes[0].checked and lanes[0].minutes == 9
+
+
+# ---------------------------------------------------------------- Reihenfolge, Ruhezeit, Zeitplan
+
+def test_plan_manual_order_beats_deadline():
+    inv = _with_gta(_inventory([_group("Pikachu", "lane-pichu")]), [_gta_group()])
+    lanes = quest.parse_campaigns(inv, now=NOW)
+    gta = next(l for l in lanes if l.trackless)
+    poke = next(l for l in lanes if not l.trackless)
+    assert quest.plan(lanes, None, NOW, []).lane is gta            # frühere Frist
+    d = quest.plan(lanes, None, NOW, [], order=[poke.campaign_id])
+    assert d.lane is poke and d.switch is True
+
+
+def test_quiet_hours_and_daily_limit():
+    q = quest.parse_quiet("02:00-08:00")
+    assert q == (120, 480) and quest.parse_quiet("") is None and quest.parse_quiet("x") is None
+    day = datetime(2026, 12, 12, 0, 0)
+    assert quest.quiet_until(day.replace(hour=3), q) == day.replace(hour=8)
+    assert quest.quiet_until(day.replace(hour=9), q) is None
+    night = quest.parse_quiet("23:00-07:00")
+    assert quest.quiet_until(day.replace(hour=23, minute=30), night) == day + timedelta(days=1, hours=7)
+    assert quest.quiet_until(day.replace(hour=6), night) == day.replace(hour=7)
+    assert quest.quiet_until(day.replace(hour=12), night) is None
+    until, why = quest.pause_until(day.replace(hour=15), q, 300, 300)
+    assert why == "Tageslimit erreicht" and until == day + timedelta(days=1)   # ab Mitternacht wieder
+    assert quest.pause_until(day.replace(hour=15), night, 300, 300)[0] == day + timedelta(days=1, hours=7)
+    assert quest.pause_until(day.replace(hour=15), q, 300, 299) == (None, "")
+    assert quest.pause_until(day.replace(hour=15), q, 0, 9999) == (None, "")
+
+
+def test_forecast_spreads_repeat_days_and_flags_missed_deadline():
+    lanes = quest.parse_campaigns(_inventory([_group("Pikachu", "lane-pichu")]), now=NOW)
+    local = datetime(2026, 11, 4, 21, 0)
+    f = quest.forecast(lanes, NOW, local, [], [], 0, None, 0)["grp-pikachu"]
+    eta = datetime.fromisoformat(f["eta"])
+    # 3 Tage zu je 20 min, rollierende 24-h-Fenster: fertig nach gut 2 Tagen
+    assert timedelta(days=2) < eta - NOW < timedelta(days=2, hours=1)
+    assert f["late"] is False and f["minutes_left"] == 60
+    tight = quest.parse_campaigns(_inventory([_group("Pikachu", "lane-pichu")],
+                                             end="2026-11-05T20:00:00Z"), now=NOW)
+    assert quest.forecast(tight, NOW, local, [], [], 0, None, 0)["grp-pikachu"]["late"] is True
+
+
+def test_forecast_reports_unreachable_goal_under_daily_limit():
+    # 60 min je 24-h-Fenster, aber nur 30 min pro Tag erlaubt -> wird nie fertig.
+    lanes = quest.parse_campaigns(_with_gta(_inventory([]), [_gta_group()]), now=NOW)
+    gid = lanes[0].group_id
+    local = datetime(2026, 11, 4, 12, 0)
+    assert quest.forecast(lanes, NOW, local, [], [], 0, None, 0)[gid]["late"] is False
+    capped = quest.forecast(lanes, NOW, local, [], [], 30, None, 0)[gid]
+    assert capped["eta"] is None and capped["late"] is True
+
+
+def test_item_groups_become_startable_once_the_game_account_is_linked():
+    camp = _listed("camp-items", "November Drops", [_item_group()])
+    assert quest.describe_campaign(camp, NOW)["startable"] is False
+    rid = camp["rewardGroups"][0]["rewards"][0]["id"]
+    quest.set_connected(camp, {rid: {"connected": True, "url": "https://x/link"}})
+    c = quest.describe_campaign(camp, NOW)
+    assert c["startable"] is True and c["auto_types"] == ["item"]
+    assert c["groups"][0]["rewards"][0]["connected"] is True
+    assert quest.group_view(c["groups"][0], None, None, set(), False)["state"] == "ready"
+    empty = {"currentUser": {"inventory": {"viewerRewardDropCampaignsInProgress": []}}}
+    assert len(quest.parse_campaigns(empty, now=NOW, seeds=[camp])) == 1
+
+
+def test_claimable_lane_counts_as_done_for_planning():
+    lanes = quest.parse_campaigns(_with_gta(_inventory([]), [_gta_group()]), now=NOW)
+    lanes[0].status = "CLAIMABLE"
+    assert quest.lane_done(lanes[0]) and quest.plan(lanes, None, NOW, []).action == "done"
+
+
+def test_streaks_sorted_and_rescue_candidate():
+    data = {"batchGetWatchStreaks": [
+        {"channel": {"id": "1", "displayName": "A", "name": "a", "stream": {"id": "s"}},
+         "value": 100, "isSuspended": False, "state": "ACTIVE", "expiresAt": None},
+        {"channel": {"id": "2", "displayName": "B", "name": "b", "stream": None},
+         "value": 80, "isSuspended": True, "state": "SUSPENDED", "expiresAt": "2026-12-12T22:21:35Z"},
+        {"channel": {"id": "3", "displayName": "C", "name": "c", "stream": {"id": "t"}},
+         "value": 40, "isSuspended": True, "state": "SUSPENDED", "expiresAt": "2026-12-13T10:00:00Z"},
+    ]}
+    st = quest.parse_streaks(data)
+    assert [s["name"] for s in st] == ["B", "C", "A"]
+    assert quest.streak_to_rescue(st)["login"] == "c"          # B ist nicht live
+    assert quest.streak_to_rescue(st, tried={"3"}) is None

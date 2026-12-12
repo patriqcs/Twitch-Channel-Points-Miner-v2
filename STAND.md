@@ -1,3 +1,31 @@
+## Neu (2026-12-12 abends, „Badges“-Tab Ausbaustufe 2: Reiter, Zeitplan, Reihenfolge, Tageslimit, Sammlung, Streaks, Spielgegenstände)
+
+- **Kisten öffnen live geprüft:** `EmoteLevelingOpenChests` funktioniert (8 Kisten → 8 neue Emotes, Account 9/20).
+  Auto-Öffnen `QUEST_AUTO_OPEN_CHESTS` (Default an) läuft mit dem Badge-Abruf alle 30 min; nach Fehlschlag 6 h Pause.
+- **Zeitplan** (`quest.forecast`): spielt den Planer in 5-min-Schritten vor (24-h-Fenster, Reihenfolge, Tageslimit,
+  Ruhezeit, ein Kanal gleichzeitig; tracklose Kampagnen mit gleichen Kategorien zählen gemeinsam). Je Gruppe
+  `eta`/`late`/`minutes_left`, Reiter „Zeitplan“, Warnung „Frist in Gefahr“. Höchstens einmal pro Minute gerechnet.
+- **Reihenfolge von Hand:** `QUEST_ORDER` (Kampagnen-IDs), `PUT /api/quest/order`; Planer `campaign_rank`
+  (gereihte zuerst, Rest nach Frist). UI: Ziehen oder Pfeile im Abschnitt „Wird gefarmt“.
+- **Tageslimit/Ruhezeit:** `QUEST_DAILY_MINUTES` (300), `QUEST_QUIET` („02:00-08:00“, lokale Zeit). Zähler
+  `QUEST_DAY_USAGE` zählt jede gemeldete Player-Minute pro Kalendertag (überlebt Neustarts). In der Pause wird
+  nichts geschaut, der Stand aber weiter gepflegt. **Achtung:** Limit unter dem Tagesziel einer Belohnung
+  (z. B. 30 bei 60 min/Fenster) heißt „nie fertig“ – rollierende Fenster verfallen; der Zeitplan zeigt das.
+- **Sammlung:** `GET /api/quest/collection` (Besitz + Herkunft aus laufenden Kampagnen + Datum aus den
+  Modul-Events, dazu „fehlt noch“). Klick legt ein Abzeichen im Chat an: `POST /api/quest/badge`
+  (`ChatSettings_SelectGlobalBadge {badgeSetID, badgeSetVersion}` / `…DeselectGlobalBadge`). **Mutation nicht live getestet.**
+- **Watch-Streaks:** `batchGetWatchStreaks` alle 30 min, Reiter „Streaks“. `QUEST_STREAK_RESCUE` (an): ist ein Streak
+  ausgesetzt und der Kanal live, schaut das Modul dort 12 min (eigene Watch-Sitzung `kind: rescue`, je Kanal
+  höchstens alle 6 h). **Ungeprüft**, ob Twitch das als Rettung wertet (am 12.12. war kein Streak ausgesetzt);
+  der Web-Client kennt für die Rettung auch VOD-Nachschauen (`suspendedWatchStreaks.recoveryScope`).
+- **Spielgegenstände:** `rewards.isAccountConnected` steht nur in `dropsCampaign(id:)`, nicht in der Liste.
+  `_probe_links` lädt den Stand je Spiel nach (nur solange der Filter „Spielgegenstände“ offen ist oder eine solche
+  Kampagne freigegeben wurde; 24 h gültig). Verknüpfte Gruppen werden farmbar (Auto-Art „Spielgegenstände“,
+  Default aus) und bei Status `CLAIMABLE` eingelöst: `claimDropRewards {dropInstanceID: "<userID>#<campaignID>#<groupID>"}`.
+  **Einlösen ungetestet** — der Account hat kein verknüpftes Spielkonto (3 Stichproben: nicht verknüpft).
+- Trockenläufe im Container nur noch mit abgeschalteten Schreibern (siehe scratch `dry2.py`-Muster: `_log`,
+  `set_list`, `set_setting` ersetzt).
+
 ## Neu (2026-12-12, „Badges“-Tab: alle Kampagnen mit Belohnungen/Bedingungen, echter Stand vor dem Schauen, Auto-Freigabe, Legendäre Emotes)
 
 - **Auslöser/Bug:** Die neuen Pokémon-Kampagnen („Pokémon Holiday Collection“, seit 10.12.) hingen bei 0 min.

@@ -22,8 +22,9 @@ die GQL-Texte. Netz, Thread und Zustand liegen in quest_manager.py.
 """
 import base64
 import json
+import re as _re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlmodel import Session
 
@@ -44,13 +45,44 @@ SEEN_KEY = "QUEST_CAMPAIGNS_SEEN"          # schon gemeldete Kampagnen-IDs
 AUTO_NEW_KEY = "QUEST_AUTO_NEW"            # neue Kampagnen ohne Rückfrage farmen
 AUTO_TYPES_KEY = "QUEST_AUTO_TYPES"        # JSON-Liste der Belohnungsarten dafür
 AUTO_MAX_KEY = "QUEST_AUTO_MAX_MINUTES"    # Deckel: Schauminuten je Belohnung
+AUTO_OPEN_KEY = "QUEST_AUTO_OPEN_CHESTS"   # Legendäre-Emote-Kisten selbst öffnen
+DAILY_LIMIT_KEY = "QUEST_DAILY_MINUTES"    # Schauminuten pro Kalendertag (0 = kein Limit)
+QUIET_KEY = "QUEST_QUIET"                  # Ruhezeit "HH:MM-HH:MM" (leer = keine)
+ORDER_KEY = "QUEST_ORDER"                  # JSON-Liste Kampagnen-IDs: Reihenfolge von Hand
+STREAK_RESCUE_KEY = "QUEST_STREAK_RESCUE"  # ausgesetzte Watch-Streaks retten
+USAGE_KEY = "QUEST_DAY_USAGE"              # {"date": "YYYY-MM-DD", "minutes": n}
 
 DEFAULT_ACCOUNT = "patriQcs"
 DEFAULT_MAX_MINUTES = 35
 DEFAULT_STALL_MINUTES = 8
 REWARD_TYPES = ("badge", "emote", "chest", "code", "item")
+# Spielgegenstände: Verknüpfung des Spielkontos steht nur in den Kampagnen-Details.
+GQL_CAMPAIGN_LINK = (
+    "query NewAllCampaignsCampaignDetails($campaignID: ID!) { dropsCampaign(id: $campaignID) { "
+    "id rewardGroups { id rewards { id distributionType isAccountConnected accountLinkURL } } } }"
+)
+# Fertig geschaute Spielgegenstände einlösen (Status CLAIMABLE).
+GQL_CLAIM = (
+    "mutation DropsPage_ClaimDropRewards($input: ClaimDropRewardsInput!) { "
+    "claimDropRewards(input: $input) { status isUserAccountConnected error { code message } } }"
+)
+GQL_WATCH_STREAKS = (
+    "query CheckoutWatchStreaks { batchGetWatchStreaks { channel { id displayName name "
+    "stream { id } } value isSuspended state expiresAt achievedAt } }"
+)
+GQL_SELECT_BADGE = (
+    "mutation ChatSettings_SelectGlobalBadge($input: SelectGlobalBadgeInput!) { "
+    "selectGlobalBadge(input: $input) { user { id selectedBadge { id setID version } } } }"
+)
+GQL_DESELECT_BADGE = (
+    "mutation ChatSettings_DeselectGlobalBadge { deselectGlobalBadge { "
+    "user { id selectedBadge { id setID version } } } }"
+)
 DEFAULT_AUTO_TYPES = ["badge", "emote", "chest"]
 DEFAULT_AUTO_MAX = 240
+DEFAULT_DAILY_LIMIT = 300
+DEFAULT_QUIET = "02:00-08:00"
+STREAK_RESCUE_MINUTES = 12   # so lange schaut das Modul einen Kanal, um den Streak zu halten
 
 GERMAN_NAMES = {
     "pichu": "Pichu", "pikachu": "Pikachu", "raichu": "Raichu",
@@ -150,7 +182,30 @@ def get_config(session: Session) -> dict:
         "auto_types": _auto_types(session),
         "auto_max_minutes": _as_int(_get(session, AUTO_MAX_KEY, DEFAULT_AUTO_MAX),
                                     DEFAULT_AUTO_MAX, 15, 3000),
+        "auto_open": _flag(session, AUTO_OPEN_KEY, True),
+        "daily_minutes": _as_int(_get(session, DAILY_LIMIT_KEY, DEFAULT_DAILY_LIMIT),
+                                 DEFAULT_DAILY_LIMIT, 0, 1440),
+        "quiet": (_get(session, QUIET_KEY, DEFAULT_QUIET) if session.get(AppSetting, QUIET_KEY)
+                  is not None else DEFAULT_QUIET) or "",
+        "order": _raw_list(session, ORDER_KEY),
+        "streak_rescue": _flag(session, STREAK_RESCUE_KEY, True),
     }
+
+
+def _flag(session: Session, key: str, default: bool) -> bool:
+    v = _get(session, key, None)
+    if v is None:
+        return default
+    return (v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _raw_list(session: Session, key: str) -> list:
+    """Wie get_list, aber in gespeicherter Reihenfolge."""
+    try:
+        v = json.loads(_get(session, key, "[]") or "[]")
+    except ValueError:
+        return []
+    return [str(x) for x in v] if isinstance(v, list) else []
 
 
 def _auto_types(session: Session) -> list:
@@ -204,8 +259,8 @@ GQL_SET_TRACK = (
     "setTrackSelection(input: $input) { error } }"
 )
 GQL_OWNED_BADGES = (
-    "query PokemonOwnedBadges { currentUser { id availableBadges { id setID title "
-    "imageURL(size: QUADRUPLE) } } }"
+    "query PokemonOwnedBadges { currentUser { id selectedBadge { id setID version } "
+    "availableBadges { id setID version title imageURL(size: QUADRUPLE) } } }"
 )
 # Legendäre Emotes (seit 2026-12-09, intern „Emote Leveling"): Sammlung und
 # ungeöffnete Kisten. Aus den Web-Bundles rekonstruiert (2026-12-12).
@@ -367,9 +422,21 @@ def parse_campaigns(data: dict, now: "datetime | None" = None,
 
 
 def _twitch_reward(g: dict) -> bool:
-    """Belohnung liegt bei Twitch selbst (Abzeichen, Emote, Truhe) statt im Spiel."""
+    """Belohnung kommt beim Account an: liegt bei Twitch selbst (Abzeichen, Emote,
+    Truhe) oder ist ein Spielgegenstand, dessen Spielkonto verknüpft ist
+    (`isAccountConnected`, wird vom Manager aus den Kampagnen-Details nachgetragen)."""
     return any((r.get("distributionType") or "").upper() != "DIRECT_ENTITLEMENT"
-               for r in g.get("rewards") or [])
+               or r.get("isAccountConnected") for r in g.get("rewards") or [])
+
+
+def set_connected(camp: dict, connected: dict) -> None:
+    """Verknüpfungsstand (reward_id -> {"connected", "url"}) in die Rohdaten eintragen."""
+    for g in camp.get("rewardGroups") or []:
+        for r in g.get("rewards") or []:
+            info = connected.get(r.get("id"))
+            if info is not None:
+                r["isAccountConnected"] = bool(info.get("connected"))
+                r["accountLinkURL"] = info.get("url") or ""
 
 
 def _seedable(camp: dict, g: dict, now: datetime) -> bool:
@@ -485,6 +552,8 @@ def _describe_group(camp: dict, g: dict) -> dict:
             "name": r.get("name") or "", "type": reward_type(r),
             "thumbnail": r.get("thumbnailURL") or "",
             "badge_set": ((r.get("dropDetail") or {}).get("badge") or {}).get("setID") or "",
+            # None = unbekannt (noch nicht geprüft); nur bei Spielgegenständen von Belang
+            "connected": r.get("isAccountConnected"), "link_url": r.get("accountLinkURL") or "",
             "pool": [{"name": pr.get("name") or "", "thumbnail": pr.get("thumbnailURL") or "",
                       "badge_set": ((pr.get("dropDetail") or {}).get("badge") or {}).get("setID") or ""}
                      for pr in ((r.get("pool") or {}).get("rewards") or [])],
@@ -522,43 +591,47 @@ def parse_discovery(data: dict, now: "datetime | None" = None) -> list:
     bei Twitch liegt. Spielgegenstände (brauchen ein verknüpftes Spielkonto) und
     Sub-Belohnungen werden nur angezeigt."""
     now = now or datetime.now(timezone.utc)
-    out = []
-    for camp in (data or {}).get("dropsCampaigns") or []:
-        if (camp.get("status") or "").upper() == "EXPIRED":
-            continue
-        end = _parse_dt(camp.get("endAt"))
-        if end is not None and end <= now:
-            continue
-        groups = [_describe_group(camp, g) for g in camp.get("rewardGroups") or []]
-        groups = [g for g in groups if g["rewards"]]
-        if not groups:
-            continue
-        can = [g for g in groups if g["startable"]]
-        badge_sets = set()
-        for g in groups:
-            if g["kind"] == "watch":
-                badge_sets |= group_badge_sets(g)
-        key, label = campaign_auto_key(camp)
-        start = _parse_dt(camp.get("startAt"))
-        out.append({
-            "id": camp.get("id") or "", "name": (camp.get("name") or "").strip(),
-            "brand": (camp.get("brandName") or "").strip(),
-            "game": ((camp.get("game") or {}).get("displayName") or ""),
-            "image": camp.get("imageURL") or "",
-            "description": (camp.get("description") or "").strip(),
-            "details_url": camp.get("detailsURL") or "",
-            "start": start.isoformat() if start else None,
-            "end": end.isoformat() if end else None,
-            "upcoming": bool(start and start > now),
-            "auto_key": key, "auto_label": label,
-            "groups": groups, "startable": bool(can),
-            "types": sorted({t for g in groups for t in g["types"]}),
-            "auto_types": sorted({t for g in can for t in g["types"]}),
-            "max_group_minutes": max((g["minutes"] * g["repeat"] for g in can), default=0),
-            "badge_sets": sorted(badge_sets), "raw": camp,
-        })
+    out = [c for c in (describe_campaign(camp, now)
+                       for camp in (data or {}).get("dropsCampaigns") or []) if c]
     out.sort(key=lambda c: c["end"] or "9999")
     return out
+
+
+def describe_campaign(camp: dict, now: datetime) -> "dict | None":
+    """Eine Kampagne der Liste in Anzeigeform; None = abgelaufen oder ohne Belohnung."""
+    if (camp.get("status") or "").upper() == "EXPIRED":
+        return None
+    end = _parse_dt(camp.get("endAt"))
+    if end is not None and end <= now:
+        return None
+    groups = [_describe_group(camp, g) for g in camp.get("rewardGroups") or []]
+    groups = [g for g in groups if g["rewards"]]
+    if not groups:
+        return None
+    can = [g for g in groups if g["startable"]]
+    badge_sets = set()
+    for g in groups:
+        if g["kind"] == "watch":
+            badge_sets |= group_badge_sets(g)
+    key, label = campaign_auto_key(camp)
+    start = _parse_dt(camp.get("startAt"))
+    return {
+        "id": camp.get("id") or "", "name": (camp.get("name") or "").strip(),
+        "brand": (camp.get("brandName") or "").strip(),
+        "game": ((camp.get("game") or {}).get("displayName") or ""),
+        "image": camp.get("imageURL") or "",
+        "description": (camp.get("description") or "").strip(),
+        "details_url": camp.get("detailsURL") or "",
+        "start": start.isoformat() if start else None,
+        "end": end.isoformat() if end else None,
+        "upcoming": bool(start and start > now),
+        "auto_key": key, "auto_label": label,
+        "groups": groups, "startable": bool(can),
+        "types": sorted({t for g in groups for t in g["types"]}),
+        "auto_types": sorted({t for g in can for t in g["types"]}),
+        "max_group_minutes": max((g["minutes"] * g["repeat"] for g in can), default=0),
+        "badge_sets": sorted(badge_sets), "raw": camp,
+    }
 
 
 # ---------------------------------------------------------------- availability
@@ -656,6 +729,37 @@ def parse_legendary(data: dict) -> "dict | None":
             "pool": pool, "chests": chests}
 
 
+def parse_streaks(data: dict) -> list:
+    """`batchGetWatchStreaks` -> [{channel_id, login, name, value, state, suspended,
+    expires_at, achieved_at, live}], ausgesetzte zuerst, dann nach Länge."""
+    out = []
+    for s in (data or {}).get("batchGetWatchStreaks") or []:
+        ch = (s or {}).get("channel") or {}
+        if not ch.get("id"):
+            continue
+        state = (s.get("state") or "").upper()
+        out.append({
+            "channel_id": str(ch["id"]), "login": (ch.get("name") or "").lower(),
+            "name": ch.get("displayName") or ch.get("name") or "",
+            "value": int(s.get("value") or 0), "state": state,
+            "suspended": bool(s.get("isSuspended")) or state == "SUSPENDED",
+            "expires_at": s.get("expiresAt"), "achieved_at": s.get("achievedAt"),
+            "live": bool(ch.get("stream")),
+        })
+    out.sort(key=lambda x: (not x["suspended"], -x["value"]))
+    return out
+
+
+def streak_to_rescue(streaks: list, tried: "set | None" = None):
+    """Der längste ausgesetzte Streak, dessen Kanal gerade live ist (und der in
+    dieser Runde noch nicht versucht wurde)."""
+    tried = tried or set()
+    for s in streaks:
+        if s["suspended"] and s["live"] and s["login"] and s["channel_id"] not in tried:
+            return s
+    return None
+
+
 def prerequisite_set(group: dict) -> str:
     """setID des Abzeichens, das für diese Gruppe schon im Besitz sein muss ("" = unbekannt/keins)."""
     for s in sorted(group_badge_sets(group)):
@@ -703,7 +807,7 @@ def group_view(g: dict, lane: "dict | None", info: "dict | None", owned: set,
         state = "running"
     elif g["kind"] != "watch":
         state = "sub" if g["kind"] == "sub" else "manual"
-    elif g["types"] == ["item"]:
+    elif g["types"] == ["item"] and not g["startable"] and not lane:
         state = "item"
     elif locked:
         state = "locked"
@@ -787,8 +891,111 @@ def _lane_from_group(camp: dict, g: dict):
 
 # ---------------------------------------------------------------- lane state
 def lane_done(lane: Lane) -> bool:
+    # CLAIMABLE: fertig geschaut, muss nur noch eingelöst werden (Spielgegenstände).
     return (lane.earned or lane.grants >= lane.repeat_times
-            or (lane.status or "").upper() == "CLAIMED")
+            or (lane.status or "").upper() in ("CLAIMED", "CLAIMABLE"))
+
+
+# ---------------------------------------------------------------- Ruhezeit / Tageslimit
+def parse_quiet(raw: str):
+    """"02:00-08:00" -> (120, 480) Minuten seit Mitternacht; None = keine Ruhezeit."""
+    m = _re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", raw or "")
+    if not m:
+        return None
+    a = int(m.group(1)) * 60 + int(m.group(2))
+    b = int(m.group(3)) * 60 + int(m.group(4))
+    if a == b or a >= 1440 or b >= 1440:
+        return None
+    return a, b
+
+
+def quiet_until(local: datetime, quiet):
+    """Ende der laufenden Ruhezeit (lokale Zeit) oder None, wenn gerade keine ist."""
+    if not quiet:
+        return None
+    a, b = quiet
+    m = local.hour * 60 + local.minute
+    day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    if a < b:
+        return day + timedelta(minutes=b) if a <= m < b else None
+    if m >= a:                      # über Mitternacht, vor Mitternacht
+        return day + timedelta(days=1, minutes=b)
+    return day + timedelta(minutes=b) if m < b else None
+
+
+def pause_until(local: datetime, quiet, daily_limit: int, used_today: int):
+    """(bis wann, Grund) falls das Modul gerade nicht schauen soll, sonst (None, "")."""
+    q = quiet_until(local, quiet)
+    if q is not None:
+        return q, "Ruhezeit"
+    if daily_limit and used_today >= daily_limit:
+        nxt = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        q2 = quiet_until(nxt, quiet)
+        return (q2 or nxt), "Tageslimit erreicht"
+    return None, ""
+
+
+# ---------------------------------------------------------------- Zeitplan
+def forecast(lanes: list, now: datetime, local: datetime, priority: list, order: list,
+             daily_limit: int, quiet, used_today: int, blocked: "dict | None" = None,
+             step: int = 5, horizon_days: int = 45) -> dict:
+    """Spielt den Planer in 5-Minuten-Schritten vor: group_id -> {"eta", "late",
+    "minutes_left"}. Berücksichtigt 24-h-Fenster, Reihenfolge, Tageslimit und
+    Ruhezeit; nur ein Kanal gleichzeitig. Kampagnen ohne Lane-Auswahl mit denselben
+    Kategorien zählen gemeinsam (zwei RuneScape-Kampagnen auf einem Kanal)."""
+    import copy
+    sim = [copy.copy(l) for l in lanes if l.enabled and not l.locked and not lane_done(l)]
+    out = {}
+    for l in sim:
+        left = (l.repeat_times - l.grants) * l.required_minutes
+        # Angefangener Tag zählt mit; ein voller Tag ist schon als grant verbucht.
+        if (l.repeat_times <= 1 or (l.window_end is not None and now < l.window_end)) \
+                and l.minutes < l.required_minutes:
+            left -= l.minutes
+        out[l.group_id] = {"eta": None, "late": True, "minutes_left": max(0, left)}
+    if not sim:
+        return out
+    blocked = dict(blocked or {})
+    t, loc = now, local
+    used = used_today
+    day = loc.date()
+    selected = None
+    for _ in range(horizon_days * 1440 // step):
+        if not sim:
+            break
+        if loc.date() != day:
+            day, used = loc.date(), 0
+        if pause_until(loc, quiet, daily_limit, used)[0] is None:
+            for l in sim:              # abgelaufene Fenster zurücksetzen
+                if l.window_end is not None and t >= l.window_end:
+                    l.minutes, l.window_end = 0, None
+            d = plan(sim, selected, t, priority, blocked, order)
+            if d.action == "watch":
+                lane = d.lane
+                selected = lane.lane or selected
+                together = [lane] + [o for o in sim if o is not lane and o.trackless
+                                     and lane.trackless and o.categories == lane.categories
+                                     and ready_at(o, t) is not None and ready_at(o, t) <= t]
+                used += step
+                for l in together:
+                    if l.window_end is None:
+                        l.window_end = t + timedelta(seconds=l.reset_seconds)
+                    l.minutes += step
+                    if l.minutes >= l.required_minutes:
+                        if l.repeat_times > 1:
+                            l.grants += 1
+                            l.minutes = l.required_minutes   # Tag voll bis Fensterende
+                        else:
+                            l.grants = l.repeat_times
+                        if l.grants >= l.repeat_times:
+                            eta = t + timedelta(minutes=step)
+                            end = l.campaign_end
+                            out[l.group_id].update(eta=eta.isoformat(),
+                                                   late=bool(end and eta > end))
+                            sim.remove(l)
+        t += timedelta(minutes=step)
+        loc += timedelta(minutes=step)
+    return out
 
 
 def day_complete(lane: Lane, now: datetime) -> bool:
@@ -832,8 +1039,17 @@ def _priority_rank(lane: Lane, priority: list) -> int:
     return len(priority)
 
 
+def campaign_rank(lane: Lane, order: "list | None"):
+    """Sortierschlüssel einer Kampagne: Platz in der Reihenfolge von Hand, sonst
+    hinter allen gereihten nach Frist."""
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    order = order or []
+    pos = order.index(lane.campaign_id) if lane.campaign_id in order else len(order)
+    return (pos, lane.campaign_end or far)
+
+
 def plan(lanes: list, selected_lane, now: datetime, priority: list,
-         blocked: "dict | None" = None) -> Decision:
+         blocked: "dict | None" = None, order: "list | None" = None) -> Decision:
     """Nächste Aktion: weiter auf der gewählten Lane, umschalten, warten, fertig."""
     blocked = blocked or {}
     open_lanes = []
@@ -854,11 +1070,10 @@ def plan(lanes: list, selected_lane, now: datetime, priority: list,
     if not open_lanes:
         return Decision("idle", resume_at=min(waits),
                         reason="alle Lanes für heute voll")
-    # Die Kampagne mit der frühesten Frist geht vor (GTA VI endet vor Pokémon);
-    # innerhalb einer Kampagne gilt die bisherige Reihenfolge.
-    far = datetime.max.replace(tzinfo=timezone.utc)
-    soonest = min((l.campaign_end or far) for l in open_lanes)
-    open_lanes = [l for l in open_lanes if (l.campaign_end or far) == soonest]
+    # Reihenfolge von Hand zuerst, sonst die Kampagne mit der frühesten Frist
+    # (GTA VI endet vor Pokémon); innerhalb einer Kampagne gilt die bisherige Reihenfolge.
+    best_rank = min(campaign_rank(l, order) for l in open_lanes)
+    open_lanes = [l for l in open_lanes if campaign_rank(l, order) == best_rank]
     # Angefangene (ausgewählte) Lane nicht wechseln, solange sie heute noch zählt.
     for lane in open_lanes:
         if selected_lane and lane.lane == selected_lane:
@@ -963,7 +1178,6 @@ def pick_from_directory(edges: list, categories: set, exclude: "set | None" = No
 # Web-Player an die Tracking-URL des HLS-Edge-Knotens schickt. Diese URL steht
 # base64-kodiert im Usher-Master-Manifest (`#EXT-X-TWITCH-INFO … C="…"`), zusammen
 # mit SERVING-ID / VIDEO-SESSION-ID, die in jedem Event mitlaufen müssen.
-import re as _re
 import uuid as _uuid
 
 

@@ -25,6 +25,18 @@ class QuestConfig(BaseModel):
     auto_new: bool | None = None
     auto_types: list[str] | None = None
     auto_max_minutes: int | None = None
+    auto_open: bool | None = None
+    daily_minutes: int | None = None
+    quiet: str | None = None
+    streak_rescue: bool | None = None
+
+
+class OrderBody(BaseModel):
+    ids: list[str]
+
+
+class BadgeBody(BaseModel):
+    set_id: str
 
 
 class SelectBody(BaseModel):
@@ -67,6 +79,17 @@ def put_config(body: QuestConfig, session: Session = Depends(get_session)):
                        [t for t in body.auto_types if t in quest.REWARD_TYPES])
     if body.auto_max_minutes is not None:
         quest.set_setting(session, quest.AUTO_MAX_KEY, str(body.auto_max_minutes))
+    if body.auto_open is not None:
+        quest.set_setting(session, quest.AUTO_OPEN_KEY, "1" if body.auto_open else "0")
+    if body.daily_minutes is not None:
+        quest.set_setting(session, quest.DAILY_LIMIT_KEY, str(body.daily_minutes))
+    if body.quiet is not None:
+        q = body.quiet.strip()
+        if q and quest.parse_quiet(q) is None:
+            raise HTTPException(status_code=400, detail="Ruhezeit im Format HH:MM-HH:MM angeben")
+        quest.set_setting(session, quest.QUIET_KEY, q)
+    if body.streak_rescue is not None:
+        quest.set_setting(session, quest.STREAK_RESCUE_KEY, "1" if body.streak_rescue else "0")
     session.commit()
     quest_manager.poke()
     return quest.get_config(session)
@@ -81,6 +104,35 @@ def get_status():
 def get_campaigns(items: bool = False):
     """items=1 nimmt reine Spielgegenstand-Kampagnen dazu (große Antwort)."""
     return quest_manager.campaigns_view(items=items)
+
+
+@router.put("/order")
+def put_order(body: OrderBody, session: Session = Depends(get_session)):
+    """Reihenfolge der Kampagnen von Hand (leer = wieder nach Frist)."""
+    import json
+    seen, ids = set(), []
+    for i in body.ids:
+        if i and i not in seen:
+            seen.add(i)
+            ids.append(i)
+    quest.set_setting(session, quest.ORDER_KEY, json.dumps(ids))
+    session.commit()
+    quest_manager.poke()
+    return {"ok": True, "order": ids}
+
+
+@router.get("/collection")
+def get_collection():
+    return quest_manager.collection_view()
+
+
+@router.post("/badge")
+def select_badge(body: BadgeBody):
+    """Chat-Abzeichen anlegen (leere set_id = ablegen)."""
+    res = quest_manager.select_badge(body.set_id.strip())
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "Fehler")
+    return res
 
 
 @router.post("/chests/open")

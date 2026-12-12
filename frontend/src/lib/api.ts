@@ -282,6 +282,11 @@ export interface QuestConfig {
   auto_new: boolean;
   auto_types: QuestRewardType[];
   auto_max_minutes: number;
+  auto_open: boolean;
+  daily_minutes: number;
+  quiet: string;
+  order: string[];
+  streak_rescue: boolean;
 }
 
 export type QuestRewardType = "badge" | "emote" | "chest" | "code" | "item" | "other";
@@ -328,6 +333,8 @@ export interface QuestReward {
   type: QuestRewardType;
   thumbnail: string;
   badge_set: string;
+  connected: boolean | null; // Spielkonto verknüpft (nur Spielgegenstände; null = ungeprüft)
+  link_url: string;
   pool: { name: string; thumbnail: string; badge_set: string }[];
 }
 
@@ -356,6 +363,9 @@ export interface QuestGroup {
   absent: boolean;
   checked: boolean;
   progress: QuestLane | null;
+  eta: string | null;
+  late: boolean;
+  minutes_left: number | null;
   prereq: {
     set: string;
     name: string;
@@ -387,12 +397,40 @@ export interface QuestCampaign {
   bucket: "upcoming" | "running" | "active" | "available" | "blocked" | "subs" | "items" | "done";
   startable: boolean;
   auto: boolean;
+  late: boolean;
+  rank: number | null;
 }
 
 export interface QuestBadge {
   set_id: string;
   title: string;
   image: string;
+  version?: string;
+}
+
+export interface QuestStreak {
+  channel_id: string;
+  login: string;
+  name: string;
+  value: number;
+  state: string;
+  suspended: boolean;
+  expires_at: string | null;
+  achieved_at: string | null;
+  live: boolean;
+}
+
+export interface QuestCollection {
+  selected: string;
+  badges: (QuestBadge & {
+    selected: boolean;
+    earned_at: string | null;
+    source: { campaign: string; group: string; kind: string; requirement: string } | null;
+  })[];
+  missing: {
+    set_id: string; title: string; image: string; campaign: string; campaign_id: string;
+    requirement: string; kind: string; end: string | null;
+  }[];
 }
 
 export interface QuestStatus {
@@ -420,6 +458,10 @@ export interface QuestStatus {
     bytes_kb?: number;
     minutes_logged?: number;
   } | null;
+  selected_badge: string;
+  streaks: QuestStreak[];
+  pause: { until: string; reason: string } | null;
+  usage: { minutes: number; limit: number };
   decision: { action: string; reason: string; lane: string | null; resume_at: string | null } | null;
   last_error: string;
   last_refresh_age: number | null;
@@ -573,6 +615,11 @@ export const api = {
   getQuestStatus: () => req<QuestStatus>("/api/quest/status"),
   getQuestCampaigns: (items: boolean) =>
     req<QuestCampaign[]>(`/api/quest/campaigns${items ? "?items=1" : ""}`),
+  getQuestCollection: () => req<QuestCollection>("/api/quest/collection"),
+  questOrder: (ids: string[]) =>
+    req<{ ok: boolean }>("/api/quest/order", { method: "PUT", body: JSON.stringify({ ids }) }),
+  questBadge: (set_id: string) =>
+    req<{ ok: boolean }>("/api/quest/badge", { method: "POST", body: JSON.stringify({ set_id }) }),
   questOpenChests: () => req<{ ok: boolean }>("/api/quest/chests/open", { method: "POST" }),
   questRefresh: () => req<{ ok: boolean }>("/api/quest/refresh", { method: "POST" }),
   questCampaign: (id: string, enabled: boolean) =>
