@@ -272,7 +272,8 @@ def internet_connection_available(host="8.8.8.8", port=53, timeout=3):
 
 
 def percentage(a, b):
-    return 0 if a == 0 else int((a / b) * 100)
+    # b == 0: Drop ohne Minutenziel im Inventar -> sonst Absturz beim Start.
+    return 0 if a == 0 or not b else int((a / b) * 100)
 
 
 def create_chunks(lst, n):
