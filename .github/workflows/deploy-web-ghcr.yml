@@ -67,6 +67,8 @@ jobs:
           outputs: type=registry,oci-mediatypes=false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            IMAGE_REV=${{ github.sha }}
           platforms: linux/amd64
           # Push a plain single-image manifest (no OCI index / attestation manifest).
           # The buildx default provenance attestation produces an index with an

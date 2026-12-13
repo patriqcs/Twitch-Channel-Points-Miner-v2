@@ -44,6 +44,11 @@ RUN chmod +x /usr/local/bin/docker-entrypoint-web.sh
 # Built frontend from stage 1
 COPY --from=frontend /fe/dist ./frontend/dist
 
+# Commit, aus dem das Image gebaut wurde: GET /api/quest/runtime zeigt ihn, und
+# bin/quest-hot.sh vergleicht damit, was sich seit dem Image geändert hat.
+ARG IMAGE_REV=""
+ENV IMAGE_REV=${IMAGE_REV}
+
 VOLUME ["/data"]
 # Default port; override at runtime with -e WEB_PORT=<port>.
 ENV WEB_PORT=8000

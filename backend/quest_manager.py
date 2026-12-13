@@ -53,11 +53,18 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _local_now() -> datetime:
+    """Ortszeit des Containers (Ruhezeit, Tageslimit, Tageswechsel)."""
+    return datetime.now()
+
+
 class QuestManager(threading.Thread):
     def __init__(self, tick: float = 5.0):
         super().__init__(name="quest-manager", daemon=True)
         self.tick = tick
-        self._stop = threading.Event()
+        # Nicht `_stop` nennen: so heißt eine interne Methode von threading.Thread,
+        # und join()/is_alive() scheitern, wenn ein Event sie verdeckt.
+        self._halt = threading.Event()
         self._lock = threading.RLock()
         self._wake = threading.Event()   # UI-Aktion -> sofort neu planen
 
@@ -117,10 +124,13 @@ class QuestManager(threading.Thread):
         self._state_saved = ""
         self._error_since: "datetime | None" = None
         self._history: "dict | None" = None   # {"badges": {set: {...}}, "emotes": {...}}
+        self._subs: "dict | None" = None      # Sub-Messung {"seen", "events"} (quest.sub_observe)
+        self._subs_saved = ""
+        self._sub_checks: dict = {}           # Kampagnen-ID -> Versuche der Nachprüfung
 
     # ------------------------------------------------------------ lifecycle
     def stop(self):
-        self._stop.set()
+        self._halt.set()
         self._wake.set()
 
     def poke(self):
@@ -130,26 +140,30 @@ class QuestManager(threading.Thread):
 
     def run(self):
         logger.info("Quest manager started.")
-        while not self._stop.is_set():
-            try:
-                self._tick()
-            except Exception as e:  # noqa: BLE001
-                self.last_error = str(e)
-                self._log(f"Fehler: {e}")
-                logger.exception("quest tick failed")
-            if self.last_error:
-                self._error_since = self._error_since or _now()
-            else:
-                self._error_since = None
-            self._save_state()
+        while not self._halt.is_set():
+            self._cycle()
             self._wake.wait(self.tick)
             self._wake.clear()
         self._stop_watch("Manager gestoppt")
         logger.info("Quest manager stopped.")
 
+    def _cycle(self):
+        """Eine Runde der Schleife: Tick, Fehler festhalten, Zustand sichern."""
+        try:
+            self._tick()
+        except Exception as e:  # noqa: BLE001
+            self.last_error = str(e)
+            self._log(f"Fehler: {e}")
+            logger.exception("quest tick failed")
+        if self.last_error:
+            self._error_since = self._error_since or _now()
+        else:
+            self._error_since = None
+        self._save_state()
+
     # ------------------------------------------------------------ helpers
     def _log(self, msg: str, event: bool = False):
-        line = f"{datetime.now().strftime('%H:%M:%S')} {msg}"
+        line = f"{_local_now().strftime('%H:%M:%S')} {msg}"
         with self._lock:
             self.log.append(line)
         logger.info("[quest] %s", msg)
@@ -178,17 +192,17 @@ class QuestManager(threading.Thread):
         def dts(d):
             out = {}
             for k, v in (d or {}).items():
-                t = quest._parse_dt(v)
+                t = quest.from_iso(v)
                 if t is not None and t > now:
                     out[k] = t
             return out
         self.blocked.update(dts(raw.get("blocked")))
         self._bad_channels.update(dts(raw.get("bad_channels")))
         for k, v in (raw.get("stall_blocks") or {}).items():
-            t = quest._parse_dt((v or {}).get("until"))
+            t = quest.from_iso((v or {}).get("until"))
             if t is not None and t > now:
                 self._stall_blocks[k] = {"until": t, "name": v.get("name") or ""}
-        if raw.get("stalls_day") == datetime.now().strftime("%Y-%m-%d"):
+        if raw.get("stalls_day") == _local_now().strftime("%Y-%m-%d"):
             self._lane_stalls.update({k: int(v) for k, v in (raw.get("stalls") or {}).items()})
         self._state_saved = self._state_dump()
 
@@ -200,7 +214,7 @@ class QuestManager(threading.Thread):
             "stall_blocks": {k: {"until": v["until"].isoformat(), "name": v["name"]}
                              for k, v in self._stall_blocks.items()},
             "stalls": dict(self._lane_stalls),
-            "stalls_day": datetime.now().strftime("%Y-%m-%d"),
+            "stalls_day": _local_now().strftime("%Y-%m-%d"),
         }, sort_keys=True)
 
     def _save_state(self):
@@ -238,7 +252,6 @@ class QuestManager(threading.Thread):
     def _tick(self):
         with Session(engine) as s:
             cfg = quest.get_config(s)
-            cover_cfg = cover.get_config(s)
         self._cfg = cfg
         if not self._state_loaded:
             self._load_state()
@@ -267,9 +280,10 @@ class QuestManager(threading.Thread):
             self._discover(token, proxies, fp)
         self._probe(token, proxies, fp)
         self._probe_links(token, proxies, fp)
+        self._sub_check(token, proxies, fp)
 
         # --- Ruhezeit / Tageslimit: nichts schauen, Stand wird weiter gepflegt
-        until, why = quest.pause_until(datetime.now(), quest.parse_quiet(cfg["quiet"]),
+        until, why = quest.pause_until(_local_now(), quest.parse_quiet(cfg["quiet"]),
                                        cfg["daily_minutes"], self._used_today())
         if until is not None:
             if self.watch:
@@ -405,7 +419,7 @@ class QuestManager(threading.Thread):
         if not self.watch:
             if time.monotonic() < self._rest_until:
                 return      # kurze Pause zwischen zwei Sitzungen
-            self._start_watch(token, proxies, fp, lane, cfg, cover_cfg)
+            self._start_watch(token, proxies, fp, lane, cfg)
         if self.watch:
             self._player_tick(token, proxies, fp, ua_web)
 
@@ -486,6 +500,8 @@ class QuestManager(threading.Thread):
         inv = ((data.get("currentUser") or {}).get("inventory") or {})
         inventory_ids = {c.get("id") for c in
                          inv.get("viewerRewardDropCampaignsInProgress") or []}
+        self._sub_observe(inv.get("viewerRewardDropCampaignsInProgress"), complete=True)
+        self._sub_observe(extra, complete=False)
         # Freigegebene, aber noch nicht begonnene Kampagnen anstoßen.
         seeds = [c["raw"] for c in self.discovered
                  if quest.campaign_state(c["id"], c["auto_key"], False, cfg, c) == "on"]
@@ -611,6 +627,7 @@ class QuestManager(threading.Thread):
             logger.debug("probe %s failed: %s", node.get("login"), e)
             return
         info = quest.parse_availability(cp.get("channelDropCampaignsProgress"))
+        self._sub_observe(cp.get("channelDropCampaignsProgress"), complete=False)
         with self._lock:
             self._avail.update(info)
             for gid in targets[key]:
@@ -789,7 +806,7 @@ class QuestManager(threading.Thread):
 
     # ------------------------------------------------------------ Tageslimit
     def _used_today(self) -> int:
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = _local_now().strftime("%Y-%m-%d")
         if self._usage is None:
             import json as _json
             with Session(engine) as s:
@@ -803,7 +820,7 @@ class QuestManager(threading.Thread):
 
     def _count_minute(self):
         import json as _json
-        self._usage = {"date": datetime.now().strftime("%Y-%m-%d"),
+        self._usage = {"date": _local_now().strftime("%Y-%m-%d"),
                        "minutes": self._used_today() + 1}
         try:
             with Session(engine) as s:
@@ -1012,8 +1029,12 @@ class QuestManager(threading.Thread):
         self._live_cache[login] = (time.monotonic(), info)
         return info
 
-    def _start_watch(self, token, proxies, fp, lane, cfg, cover_cfg):
-        pool = list(cfg["pool"] or list(cover_cfg.get("pool") or []))
+    def _start_watch(self, token, proxies, fp, lane, cfg):
+        pool = list(cfg["pool"])
+        if not pool:
+            # Kein eigener Pool: die Tarn-Kanäle nehmen (nur hier gebraucht).
+            with Session(engine) as s:
+                pool = list(cover.get_config(s).get("pool") or [])
         streak = {}
         if cfg.get("streak_channels"):
             # Kanäle mit Watch-Streak: Farmen dort hält den Streak nebenbei.
@@ -1085,6 +1106,7 @@ class QuestManager(threading.Thread):
             cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
                            quest.GQL_CHANNEL_PROGRESS, {"channelID": info["channel_id"]})
             groups = quest.parse_availability(cp.get("channelDropCampaignsProgress") or None)
+            self._sub_observe(cp.get("channelDropCampaignsProgress"), complete=False)
         except Exception as e:  # noqa: BLE001
             logger.debug("precheck %s failed: %s", channel, e)
             return True
@@ -1331,7 +1353,73 @@ class QuestManager(threading.Thread):
         return out
 
     def sub_advice(self) -> dict:
-        return {"entries": quest.sub_advice(self.campaigns_view(items=False)), "verified": False}
+        with self._lock:
+            measure = quest.sub_measure_view(self._sub_state(), _now())
+        return {"entries": quest.sub_advice(self.campaigns_view(items=False)),
+                "verified": measure["verified"], "measure": measure}
+
+    # ------------------------------------------------------------ Sub-Messung
+    def _sub_state(self) -> dict:
+        import json as _json
+        with self._lock:
+            if self._subs is None:
+                try:
+                    with Session(engine) as s:
+                        self._subs = _json.loads(quest._get(s, quest.SUB_MEASURE_KEY, "") or "{}")
+                except Exception:  # noqa: BLE001
+                    logger.exception("quest sub measure not loaded")
+                    self._subs = {}
+                self._subs_saved = _json.dumps(self._subs, sort_keys=True)
+            return self._subs
+
+    def _sub_observe(self, campaigns, complete: bool):
+        """Sub-Zähler einer Twitch-Antwort (Inventar oder Kanal-Fortschritt) in die
+        Messung einarbeiten. Ohne Kampagnenliste fehlen Namen und Kategorien für den
+        Vergleich -> erst auswerten, wenn sie geladen ist."""
+        import json as _json
+        if not self.discovered or (not campaigns and not complete):
+            return
+        try:
+            with self._lock:
+                state = self._sub_state()
+                notes = quest.sub_observe(state, quest.sub_counts(campaigns),
+                                          quest.sub_campaigns(self.discovered), _now(), complete)
+                dump = _json.dumps(state, sort_keys=True)
+            for note in notes:
+                self._log(note, event=True)
+            if notes:
+                self._sub_checks.clear()        # neue Messung: Nachprüfungen von vorn
+            if dump != self._subs_saved:
+                with Session(engine) as s:
+                    quest.set_setting(s, quest.SUB_MEASURE_KEY, dump)
+                    s.commit()
+                self._subs_saved = dump
+        except Exception:  # noqa: BLE001
+            logger.exception("quest sub measure failed")
+
+    def _sub_check(self, token, proxies, fp):
+        """Nach einem erkannten Sub: Kampagnen, die hätten mitzählen können und nicht
+        im Inventar stehen, über einen Kanal ihrer Kategorie nachsehen. Höchstens eine
+        Abfrage je PROBE_GAP und drei Versuche je Kampagne."""
+        pending = quest.sub_pending(self._sub_state(), _now())
+        mono = time.monotonic()
+        if not pending or mono - self._last_probe < PROBE_GAP:
+            return
+        meta = quest.sub_campaigns(self.discovered)
+        for cid in pending:
+            if cid not in meta or self._sub_checks.get(cid, 0) >= 3:
+                continue
+            self._sub_checks[cid] = self._sub_checks.get(cid, 0) + 1
+            self._last_probe = mono
+            node = self._directory_node(token, proxies, fp, set(meta[cid]["categories"]), limit=2)
+            if node and node.get("id"):
+                try:
+                    cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
+                                   quest.GQL_CHANNEL_PROGRESS, {"channelID": node["id"]})
+                    self._sub_observe(cp.get("channelDropCampaignsProgress"), complete=False)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("sub check %s failed: %s", cid, e)
+            return
 
     def _lanes_view(self, now) -> list:
         selected = self._selected_for(self.lanes)
@@ -1475,7 +1563,7 @@ class QuestManager(threading.Thread):
             return data
         cfg = self._cfg
         try:
-            data = quest.forecast(self.lanes, now, datetime.now(), cfg.get("priority") or [],
+            data = quest.forecast(self.lanes, now, _local_now(), cfg.get("priority") or [],
                                   cfg.get("order") or [], int(cfg.get("daily_minutes") or 0),
                                   quest.parse_quiet(cfg.get("quiet") or ""), self._used_today(),
                                   self.blocked, fresh_first=bool(cfg.get("fresh_first")))

@@ -299,8 +299,19 @@ export interface QuestLine {
   grants: number; minutes: number; days_left: number; locked: boolean; selected: boolean; manual: boolean;
 }
 
+export interface QuestSubMeasure {
+  // none: noch nichts gemessen; multi: ein Sub zählte für mehrere Kampagnen; single: nur für eine
+  state: "none" | "multi" | "single";
+  verified: boolean;
+  at: string | null;
+  text: string;
+  multi: number;
+  single: number;
+}
+
 export interface QuestSubAdvice {
   verified: boolean;
+  measure?: QuestSubMeasure;
   entries: {
     categories: string[]; count: number; subs: number;
     rewards: { campaign: string; name: string; subs: number; thumbnail: string; channel_bound: boolean; end: string | null }[];
@@ -483,6 +494,9 @@ export interface QuestStatus {
   usage: { minutes: number; limit: number };
   decision: { action: string; reason: string; lane: string | null; resume_at: string | null } | null;
   alerts?: { level: "error" | "warn"; text: string }[];
+  // Laufender Code: Commit des Images und, falls das Quest-Modul seither ohne
+  // Neustart nachgeladen wurde, dessen Commit.
+  runtime?: { image_rev: string; hot_rev: string; loaded_at: string | null; reloads: number; last_error: string };
   lines?: QuestLine[];
   resting?: boolean;
   last_error: string;

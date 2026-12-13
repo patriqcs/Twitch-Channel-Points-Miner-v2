@@ -26,7 +26,7 @@ import re as _re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from backend.models import AppSetting
 
@@ -58,6 +58,7 @@ FRESH_FIRST_KEY = "QUEST_FRESH_FIRST"      # Mehrtages-Belohnungen zuerst (Fenst
 STREAK_CHANNELS_KEY = "QUEST_STREAK_CHANNELS"  # Kanäle mit Watch-Streak bevorzugen
 STATE_KEY = "QUEST_STATE"                  # Sperren/Stillstände (übersteht Neustarts)
 HISTORY_KEY = "QUEST_HISTORY"              # wann welches Abzeichen/Emote dazukam
+SUB_MEASURE_KEY = "QUEST_SUB_MEASURE"      # Sub-Zähler und Messungen (sub_observe)
 JUST_CHATTING = "509658"
 
 DEFAULT_ACCOUNT = "patriQcs"
@@ -169,62 +170,57 @@ def _as_int(v, default, lo, hi):
         return default
 
 
+_TRUE = ("1", "true", "yes", "on")
+
+
 def get_config(session: Session) -> dict:
+    # Eine Abfrage für alle Einstellungen: der Manager liest sie in jedem Tick.
+    vals = {row.key: row.value for row in session.exec(
+        select(AppSetting).where(AppSetting.key.startswith("QUEST_")))}
+
+    def flag(key: str, default: bool) -> bool:
+        v = vals.get(key)
+        return default if v is None else (v or "").strip().lower() in _TRUE
+
+    def items(key: str) -> list:
+        try:
+            v = json.loads(vals.get(key) or "[]")
+        except ValueError:
+            return []
+        return [str(x) for x in v] if isinstance(v, list) else []
+
+    def number(key: str, default: int, lo: int, hi: int) -> int:
+        return _as_int(vals.get(key, default), default, lo, hi)
+
     return {
-        "enabled": (_get(session, ENABLED_KEY, "0") or "0").strip().lower()
-        in ("1", "true", "yes", "on"),
-        "account": (_get(session, ACCOUNT_KEY, DEFAULT_ACCOUNT) or DEFAULT_ACCOUNT).strip(),
-        "priority": parse_priority(_get(session, PRIORITY_KEY, "") or ""),
-        "priority_raw": _get(session, PRIORITY_KEY, "") or "",
-        "pool": parse_priority(_get(session, POOL_KEY, "") or ""),
-        "pool_raw": _get(session, POOL_KEY, "") or "",
-        "max_minutes": _as_int(_get(session, MAX_MINUTES_KEY, DEFAULT_MAX_MINUTES),
-                               DEFAULT_MAX_MINUTES, 20, 180),
-        "stall_minutes": _as_int(_get(session, STALL_MINUTES_KEY, DEFAULT_STALL_MINUTES),
-                                 DEFAULT_STALL_MINUTES, 3, 60),
-        "campaigns_on": get_list(session, CAMPAIGNS_ON_KEY),
-        "campaigns_off": get_list(session, CAMPAIGNS_OFF_KEY),
-        "auto_keys": get_list(session, AUTO_KEYS_KEY),
-        "auto_new": (_get(session, AUTO_NEW_KEY, "1") or "1").strip().lower()
-        in ("1", "true", "yes", "on"),
-        "auto_types": _auto_types(session),
-        "auto_max_minutes": _as_int(_get(session, AUTO_MAX_KEY, DEFAULT_AUTO_MAX),
-                                    DEFAULT_AUTO_MAX, 15, 3000),
-        "auto_open": _flag(session, AUTO_OPEN_KEY, True),
-        "daily_minutes": _as_int(_get(session, DAILY_LIMIT_KEY, DEFAULT_DAILY_LIMIT),
-                                 DEFAULT_DAILY_LIMIT, 0, 1440),
-        "quiet": (_get(session, QUIET_KEY, DEFAULT_QUIET) if session.get(AppSetting, QUIET_KEY)
-                  is not None else DEFAULT_QUIET) or "",
-        "order": _raw_list(session, ORDER_KEY),
-        "streak_rescue": _flag(session, STREAK_RESCUE_KEY, True),
-        "humanize": _flag(session, HUMANIZE_KEY, True),
-        "precheck": _flag(session, PRECHECK_KEY, True),
-        "bundle": _flag(session, BUNDLE_KEY, True),
-        "fresh_first": _flag(session, FRESH_FIRST_KEY, True),
-        "streak_channels": _flag(session, STREAK_CHANNELS_KEY, True),
+        "enabled": (vals.get(ENABLED_KEY) or "0").strip().lower() in _TRUE,
+        "account": (vals.get(ACCOUNT_KEY) or DEFAULT_ACCOUNT).strip(),
+        "priority": parse_priority(vals.get(PRIORITY_KEY) or ""),
+        "priority_raw": vals.get(PRIORITY_KEY) or "",
+        "pool": parse_priority(vals.get(POOL_KEY) or ""),
+        "pool_raw": vals.get(POOL_KEY) or "",
+        "max_minutes": number(MAX_MINUTES_KEY, DEFAULT_MAX_MINUTES, 20, 180),
+        "stall_minutes": number(STALL_MINUTES_KEY, DEFAULT_STALL_MINUTES, 3, 60),
+        "campaigns_on": items(CAMPAIGNS_ON_KEY),
+        "campaigns_off": items(CAMPAIGNS_OFF_KEY),
+        "auto_keys": items(AUTO_KEYS_KEY),
+        "auto_new": (vals.get(AUTO_NEW_KEY) or "1").strip().lower() in _TRUE,
+        # Nichts gespeichert -> Standardarten; eine gespeicherte leere Liste bleibt leer.
+        "auto_types": ([t for t in items(AUTO_TYPES_KEY) if t in REWARD_TYPES]
+                       if AUTO_TYPES_KEY in vals else list(DEFAULT_AUTO_TYPES)),
+        "auto_max_minutes": number(AUTO_MAX_KEY, DEFAULT_AUTO_MAX, 15, 3000),
+        "auto_open": flag(AUTO_OPEN_KEY, True),
+        "daily_minutes": number(DAILY_LIMIT_KEY, DEFAULT_DAILY_LIMIT, 0, 1440),
+        # Gespeichertes "" heißt: keine Ruhezeit.
+        "quiet": vals.get(QUIET_KEY, DEFAULT_QUIET) or "",
+        "order": items(ORDER_KEY),
+        "streak_rescue": flag(STREAK_RESCUE_KEY, True),
+        "humanize": flag(HUMANIZE_KEY, True),
+        "precheck": flag(PRECHECK_KEY, True),
+        "bundle": flag(BUNDLE_KEY, True),
+        "fresh_first": flag(FRESH_FIRST_KEY, True),
+        "streak_channels": flag(STREAK_CHANNELS_KEY, True),
     }
-
-
-def _flag(session: Session, key: str, default: bool) -> bool:
-    v = _get(session, key, None)
-    if v is None:
-        return default
-    return (v or "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _raw_list(session: Session, key: str) -> list:
-    """Wie get_list, aber in gespeicherter Reihenfolge."""
-    try:
-        v = json.loads(_get(session, key, "[]") or "[]")
-    except ValueError:
-        return []
-    return [str(x) for x in v] if isinstance(v, list) else []
-
-
-def _auto_types(session: Session) -> list:
-    if session.get(AppSetting, AUTO_TYPES_KEY) is None:
-        return list(DEFAULT_AUTO_TYPES)
-    return [t for t in get_list(session, AUTO_TYPES_KEY) if t in REWARD_TYPES]
 
 
 # ---------------------------------------------------------------- GQL texts
@@ -321,6 +317,16 @@ def _parse_dt(s):
         except ValueError:
             continue
     return None
+
+
+def from_iso(value) -> "datetime | None":
+    """Zeitstempel, den das Modul selbst gespeichert hat (isoformat mit Zeitzone).
+    `_parse_dt` kennt nur Twitchs Schreibweise."""
+    try:
+        t = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
 
 
 @dataclass
@@ -990,6 +996,181 @@ def sub_advice(views: list) -> list:
         out.append(m)
     out.sort(key=lambda m: (-m["count"], m["subs"], m["categories"][0] if m["categories"] else ""))
     return out
+
+
+# ---------------------------------------------------------------- Sub-Messung
+# Zählt ein Sub für mehrere Kampagnen zugleich? Das Modul kauft nie Subs; es merkt
+# sich die Sub-Zähler, die Twitch im Inventar und im Kanal-Fortschritt mitliefert,
+# und wertet aus, was sich nach einem Sub des Nutzers bewegt hat.
+SUB_PENDING_HOURS = 24      # so lange wird einer offenen Nachprüfung nachgegangen
+
+
+def sub_counts(campaigns: "list | None") -> dict:
+    """Kampagnen-JSON (Inventar oder Kanal-Fortschritt) -> Kampagnen-ID -> gezählte
+    Subs. Die Stufen einer Kampagne (1/2/3 Subs) teilen sich einen Zähler; Twitch
+    liefert `null` statt 0. Gesperrte Gruppen (`self: null`) sagen nichts aus."""
+    out = {}
+    for camp in campaigns or []:
+        n = None
+        for g in camp.get("rewardGroups") or []:
+            pc = g.get("progressCriteria") or {}
+            me = g.get("self")
+            if (pc.get("requirementType") or "").upper() != "SUB" or me is None:
+                continue
+            n = max(n or 0, int(me.get("currentSubs") or 0))
+        if n is not None and camp.get("id"):
+            out[camp["id"]] = n
+    return out
+
+
+def sub_campaigns(discovered: list) -> dict:
+    """Laufende Kampagnen mit Sub-Belohnung (aus parse_discovery):
+    ID -> {"name", "categories": {id: name}, "need": höchste Stufe}. Draußen bleiben
+    kanalgebundene Sub-Belohnungen (dort zählt nur ein Sub in genau diesen Kanälen)
+    und Spielgegenstände ohne verknüpftes Spielkonto (unklar, ob der Sub dort zählt)."""
+    out = {}
+    for c in discovered:
+        if c.get("upcoming"):
+            continue
+        cats, need = {}, 0
+        for g in c.get("groups") or []:
+            if g.get("kind") != "sub" or g.get("channel_bound"):
+                continue
+            if g.get("types") == ["item"] and not all(
+                    r.get("connected") for r in g.get("rewards") or []):
+                continue
+            cats.update(g.get("category_map") or {})
+            need = max(need, int(g.get("subs") or 0))
+        if need:
+            out[c["id"]] = {"name": c["name"], "categories": cats, "need": need}
+    return out
+
+
+def _sub_state(ev: dict, meta: dict) -> str:
+    """multi: zwei Kampagnen einer Kategorie zählten zugleich. single: eine
+    vergleichbare blieb stehen. open: Nachprüfung steht aus. alone: kein Vergleich."""
+    cats = [set((meta.get(c["id"]) or {}).get("categories") or {}) for c in ev["counted"]]
+    if any(a & b for i, a in enumerate(cats) for b in cats[i + 1:]):
+        return "multi"
+    if ev["not_counted"]:
+        return "single"
+    return "open" if ev["pending"] else "alone"
+
+
+def _sub_note(ev: dict, meta: dict) -> str:
+    names = ", ".join(c["name"] for c in ev["counted"])
+    if ev["state"] == "multi":
+        return f"Sub erkannt: zählt für {len(ev['counted'])} Kampagnen zugleich ({names})"
+    if ev["state"] == "single":
+        return (f"Sub erkannt: zählt für {names}, nicht für "
+                + ", ".join(c["name"] for c in ev["not_counted"]))
+    if ev["state"] == "open":
+        rest = ", ".join((meta.get(c) or {}).get("name") or c for c in ev["pending"])
+        return f"Sub erkannt: zählt für {names} – prüfe noch {rest}"
+    return f"Sub erkannt: zählt für {names} (keine vergleichbare Kampagne)"
+
+
+def sub_observe(state: dict, counts: dict, meta: dict, now: datetime, complete: bool) -> list:
+    """Beobachtete Sub-Zähler (Kampagnen-ID -> Subs) in den Messzustand einarbeiten;
+    `state` = {"seen", "events"} wird verändert. Gibt Meldungen fürs Protokoll zurück.
+
+    complete=True: `counts` stammt aus dem Inventar. Das führt jede begonnene
+    Kampagne; was dort neu auftaucht, stand vorher bei 0. In einer Kanal-Antwort
+    (False) kann ein unbekannter Zähler von früher stammen -> nur merken. Die erste
+    Inventar-Antwort setzt nur den Ausgangsstand.
+
+    Verglichen wird nur mit Kampagnen, die den Sub in jeder Kategorie der zählenden
+    Kampagne hätten annehmen müssen (deren Kategorien sind eine Obermenge) und die
+    noch nicht fertig sind. `meta` = sub_campaigns()."""
+    if "seen" not in state:
+        if complete:
+            state["seen"] = dict(counts)
+            state.setdefault("events", [])
+        return []
+    seen, events = state["seen"], state.setdefault("events", [])
+    risen = {}
+    for cid, n in counts.items():
+        old = seen.get(cid, 0 if complete else None)
+        if old is not None and n > old:
+            risen[cid] = (old, n)
+
+    def entry(cid, **more):
+        return {"id": cid, "name": (meta.get(cid) or {}).get("name") or cid, **more}
+
+    changed = []
+    # Offene Nachprüfungen früherer Messungen: die Kampagne stand nicht im Inventar,
+    # also bei 0 -> alles darüber hat der Sub gebracht.
+    for ev in events:
+        for cid in [c for c in ev["pending"] if c in counts]:
+            ev["pending"].remove(cid)
+            old = seen.get(cid, 0)
+            if counts[cid] > old:
+                risen.pop(cid, None)
+                ev["counted"].append(entry(cid, **{"from": old, "to": counts[cid]}))
+            else:
+                ev["not_counted"].append(entry(cid))
+            if ev not in changed:
+                changed.append(ev)
+    if risen:
+        ev = {"at": now.isoformat(), "not_counted": [], "pending": [],
+              "counted": [entry(cid, **{"from": old, "to": n})
+                          for cid, (old, n) in sorted(risen.items())]}
+        for rid, info in sorted(meta.items()):
+            if rid in risen or counts.get(rid, seen.get(rid, 0)) >= info["need"]:
+                continue
+            rival = set(info["categories"])
+            if not any(set((meta.get(cid) or {}).get("categories") or {"?"}) <= rival
+                       for cid in risen):
+                continue
+            if rid in counts:
+                ev["not_counted"].append(entry(rid))
+            else:
+                ev["pending"].append(rid)
+        events.append(ev)
+        changed.append(ev)
+    notes = []
+    for ev in changed:
+        before, ev["state"] = ev.get("state"), _sub_state(ev, meta)
+        if ev["state"] != before:
+            notes.append(_sub_note(ev, meta))
+    seen.update(counts)
+    del events[:-10]
+    return notes
+
+
+def sub_pending(state: dict, now: datetime) -> list:
+    """Kampagnen, deren Zähler nach einem Sub noch nachgesehen werden muss."""
+    out = []
+    for ev in (state or {}).get("events") or []:
+        at = from_iso(ev.get("at"))
+        if at is None or now - at > timedelta(hours=SUB_PENDING_HOURS):
+            continue
+        out += [c for c in ev["pending"] if c not in out]
+    return out
+
+
+def sub_measure_view(state: "dict | None", now: "datetime | None" = None) -> dict:
+    """Ergebnis der Messung für den Sub-Ratgeber (letzte entschiedene Messung)."""
+    events = (state or {}).get("events") or []
+    decided = [e for e in events if e.get("state") in ("multi", "single")]
+    if not decided:
+        text = ("Ob Twitch einen Sub für mehrere Kampagnen zugleich anrechnet, ist noch nicht "
+                "gemessen. Das Modul misst beim nächsten Sub selbst mit.")
+        if now is not None and sub_pending(state, now):
+            text = "Ein Sub wurde erkannt; die Nachprüfung der anderen Kampagnen läuft noch."
+        return {"state": "none", "verified": False, "at": None, "text": text,
+                "multi": 0, "single": 0, "events": []}
+    last = decided[-1]
+    names = ", ".join(c["name"] for c in last["counted"])
+    if last["state"] == "multi":
+        text = f"Ein Sub zählte für {len(last['counted'])} Kampagnen zugleich ({names})."
+    else:
+        text = (f"Der Sub zählte für {names}, aber nicht für "
+                + ", ".join(c["name"] for c in last["not_counted"])
+                + ". Möglich ist auch, dass der Kanal dort nicht teilnimmt.")
+    multi = sum(1 for e in decided if e["state"] == "multi")
+    return {"state": last["state"], "verified": True, "at": last["at"], "text": text,
+            "multi": multi, "single": len(decided) - multi, "events": decided[-5:]}
 
 
 def forecast(lanes: list, now: datetime, local: datetime, priority: list, order: list,

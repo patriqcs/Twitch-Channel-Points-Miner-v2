@@ -2,15 +2,15 @@
 """Badge-Quests (Reward-Drops: GTA VI, Pokémon): Konfiguration, Status, manuelle Lane-Wahl.
 
 Die Arbeit macht der Hintergrund-Thread backend/quest_manager.py; hier nur die
-Oberfläche dazu.
+Oberfläche dazu. Der Manager wird bei jedem Aufruf über das Modul geholt
+(`qm.quest_manager`), weil er nach einem Neuladen ein anderes Objekt ist.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session
 
-from backend import quest
+from backend import quest, quest_manager as qm, quest_reload
 from backend.db import get_session
-from backend.quest_manager import quest_manager
 
 router = APIRouter(prefix="/api/quest", tags=["quest"])
 
@@ -102,19 +102,19 @@ def put_config(body: QuestConfig, session: Session = Depends(get_session)):
         if v is not None:
             quest.set_setting(session, key, "1" if v else "0")
     session.commit()
-    quest_manager.poke()
+    qm.quest_manager.poke()
     return quest.get_config(session)
 
 
 @router.get("/status")
 def get_status():
-    return quest_manager.status()
+    return {**qm.quest_manager.status(), "runtime": quest_reload.runtime()}
 
 
 @router.get("/campaigns")
 def get_campaigns(items: bool = False):
     """items=1 nimmt reine Spielgegenstand-Kampagnen dazu (große Antwort)."""
-    return quest_manager.campaigns_view(items=items)
+    return qm.quest_manager.campaigns_view(items=items)
 
 
 @router.put("/order")
@@ -128,14 +128,14 @@ def put_order(body: OrderBody, session: Session = Depends(get_session)):
             ids.append(i)
     quest.set_setting(session, quest.ORDER_KEY, json.dumps(ids))
     session.commit()
-    quest_manager.poke()
+    qm.quest_manager.poke()
     return {"ok": True, "order": ids}
 
 
 @router.get("/subs")
 def get_subs():
     """Sub-Ratgeber: wo ein Sub die meisten offenen Sub-Belohnungen bedient."""
-    return quest_manager.sub_advice()
+    return qm.quest_manager.sub_advice()
 
 
 @router.put("/lines")
@@ -144,19 +144,19 @@ def put_lines(body: OrderBody, session: Session = Depends(get_session)):
     names = [n.strip() for n in body.ids if n and n.strip()]
     quest.set_setting(session, quest.PRIORITY_KEY, ", ".join(names))
     session.commit()
-    quest_manager.poke()
+    qm.quest_manager.poke()
     return {"ok": True, "priority": names}
 
 
 @router.get("/collection")
 def get_collection():
-    return quest_manager.collection_view()
+    return qm.quest_manager.collection_view()
 
 
 @router.post("/badge")
 def select_badge(body: BadgeBody):
     """Chat-Abzeichen anlegen (leere set_id = ablegen)."""
-    res = quest_manager.select_badge(body.set_id.strip())
+    res = qm.quest_manager.select_badge(body.set_id.strip())
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error") or "Fehler")
     return res
@@ -165,21 +165,39 @@ def select_badge(body: BadgeBody):
 @router.post("/chests/open")
 def open_chests():
     """Alle ungeöffneten Legendäre-Emote-Kisten öffnen."""
-    res = quest_manager.open_chests()
+    res = qm.quest_manager.open_chests()
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error") or "Fehler")
     return res
 
 
+@router.get("/runtime")
+def get_runtime():
+    """Laufender Code-Stand: Image und zuletzt neu geladener Stand."""
+    return quest_reload.runtime()
+
+
+@router.post("/reload")
+def reload_module():
+    """Quest-Modul neu laden, ohne die Miner anzufassen (siehe bin/quest-hot.sh).
+    409 = der alte Manager hält noch nicht an (gleich noch einmal), 500 = der neue
+    Code lädt nicht (der alte läuft weiter)."""
+    res = quest_reload.reload()
+    if not res.get("ok"):
+        raise HTTPException(status_code=409 if res.get("retry") else 500,
+                            detail=res.get("error") or "Fehler")
+    return res
+
+
 @router.post("/refresh")
 def refresh():
-    quest_manager.poke()
+    qm.quest_manager.poke()
     return {"ok": True}
 
 
 @router.post("/select")
 def select_lane(body: SelectBody):
-    res = quest_manager.select_lane_manual(body.lane)
+    res = qm.quest_manager.select_lane_manual(body.lane)
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error") or "Fehler")
     return res
@@ -194,7 +212,7 @@ def set_campaign(body: CampaignBody, session: Session = Depends(get_session)):
     quest.toggle_in_list(session, quest.CAMPAIGNS_ON_KEY, cid, body.enabled)
     quest.toggle_in_list(session, quest.CAMPAIGNS_OFF_KEY, cid, not body.enabled)
     session.commit()
-    quest_manager.poke()
+    qm.quest_manager.poke()
     return {"ok": True}
 
 
@@ -206,5 +224,5 @@ def set_auto(body: AutoBody, session: Session = Depends(get_session)):
         raise HTTPException(status_code=400, detail="Schlüssel fehlt")
     quest.toggle_in_list(session, quest.AUTO_KEYS_KEY, key, body.enabled)
     session.commit()
-    quest_manager.poke()
+    qm.quest_manager.poke()
     return {"ok": True}

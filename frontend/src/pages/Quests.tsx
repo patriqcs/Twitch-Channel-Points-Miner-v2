@@ -473,11 +473,18 @@ function SubAdviceCard() {
   const entries = data?.entries ?? [];
   if (entries.length === 0) return null;
   const shown = all ? entries : entries.slice(0, 3);
+  const m = data?.measure;
+  const runs = m ? m.multi + m.single : 0;
   return (
     <Card>
       <div className="font-medium">Sub-Ratgeber</div>
       <p className="mt-1 text-xs text-zinc-500">
-        Wo ein Sub die meisten offenen Sub-Belohnungen bedient, beste Kategorie zuerst. Ob Twitch einen Sub für mehrere Kampagnen zugleich anrechnet, ist noch nicht gemessen; der Kanal muss an der Kampagne teilnehmen.
+        Wo ein Sub die meisten offenen Sub-Belohnungen bedient, beste Kategorie zuerst. Der Kanal muss an der Kampagne teilnehmen.
+      </p>
+      <p className={`mt-1 text-xs ${m?.verified ? (m.state === "multi" ? "text-emerald-300" : "text-amber-300") : "text-zinc-500"}`}>
+        {m?.verified
+          ? `Gemessen am ${fmtTime(m.at)}: ${m.text}${runs > 1 ? ` Bisher ${runs} Messungen: ${m.multi}× mehrfach, ${m.single}× einfach.` : ""}`
+          : m?.text ?? "Ob Twitch einen Sub für mehrere Kampagnen zugleich anrechnet, ist noch nicht gemessen."}
       </p>
       <div className="mt-2 divide-y divide-zinc-800">
         {shown.map((e, i) => (
@@ -1147,6 +1154,15 @@ export default function Quests() {
               {(status?.log ?? []).length === 0 && <div>–</div>}
             </div>
           </Card>
+
+          {status?.runtime && (status.runtime.image_rev || status.runtime.hot_rev) && (
+            <p className="text-xs text-zinc-600">
+              Code-Stand: Image {status.runtime.image_rev ? status.runtime.image_rev.slice(0, 7) : "unbekannt"}
+              {status.runtime.hot_rev && status.runtime.hot_rev !== status.runtime.image_rev
+                ? ` · Quest-Modul ohne Neustart nachgeladen: ${status.runtime.hot_rev.slice(0, 7)}${status.runtime.loaded_at ? ` (${fmtTime(status.runtime.loaded_at)})` : ""}`
+                : ""}
+            </p>
+          )}
         </>
       )}
     </div>

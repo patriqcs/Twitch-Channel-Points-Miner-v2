@@ -1,0 +1,267 @@
+# -*- coding: utf-8 -*-
+"""Ablauf-Tests für den Quest-Manager: ganze Tage gegen ein nachgestelltes Twitch.
+
+Die Unit-Tests in test_quest.py prüfen einzelne Funktionen. Hier läuft der echte
+Manager-Tick über Stunden und Tage (gefälschte Uhr), weil die meisten Fehler erst
+im Zusammenspiel auftreten: hängende Sitzungen, Linien, die nie gewählt werden,
+Belohnungen, die sich gegenseitig blockieren. Aufbau des Gerüsts: questsim.py.
+"""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from questsim import JC, Campaign, Channel, Clock, FakeTwitch, Group, Sim
+
+T0 = datetime(2026, 12, 13, 10, 0, tzinfo=timezone.utc)
+END = datetime(2027, 3, 2, 6, 0, tzinfo=timezone.utc)
+END_BALLS = datetime(2027, 1, 31, 6, 0, tzinfo=timezone.utc)
+TRACK = "pokemon#track"
+POOL = ("munchlax", "slowpoke", "psyduck")
+
+
+def _lines(**prinplup):
+    """Die Linien der Holiday-Kampagne: jede Entwicklung braucht ihre Vorstufe."""
+    return Campaign("camp-lines", "Pokémon Holiday Collection", [
+        Group("prinplup", "Prinplup", track=TRACK, lane="lane-prinplup", needs="piplup",
+              badge="prinplup", **prinplup),
+        Group("empoleon", "Empoleon", track=TRACK, lane="lane-prinplup", needs="prinplup",
+              badge="empoleon"),
+        Group("golduck", "Golduck", track=TRACK, lane="lane-golduck", needs="psyduck",
+              badge="golduck"),
+        Group("snorlax", "Snorlax", track=TRACK, lane="lane-snorlax", needs="munchlax",
+              badge="snorlax"),
+        Group("slowbro", "Slowbro", track=TRACK, lane="lane-slowbro", needs="slowpoke",
+              badge="slowbro"),
+    ], END, started=True)
+
+
+def _balls():
+    """Drei gleiche Great Balls (nach drei Subs freigeschaltet), je eine Truhe."""
+    return Campaign("camp-balls", "Pokémon Holiday Collection", [
+        Group(f"ball-{i}", "Great Ball", track=TRACK, pool=POOL) for i in (1, 2, 3)],
+        END_BALLS, started=True)
+
+
+def _holiday(monkeypatch, inventory="unlocked"):
+    twitch = FakeTwitch(Clock(T0), [_balls(), _lines()], [Channel("jc1")],
+                        owned=["piplup"], selection={TRACK: "lane-prinplup"},
+                        inventory=inventory)
+    return Sim(monkeypatch, twitch), twitch
+
+
+def test_first_great_ball_and_selected_line_fill_their_day_in_one_session(monkeypatch):
+    sim, twitch = _holiday(monkeypatch)
+
+    sim.run(hours=2)
+
+    ball1, ball2, ball3 = (twitch.group(f"ball-{i}") for i in (1, 2, 3))
+    prinplup = twitch.group("prinplup")
+    assert (ball1.watched, ball1.grants) == (20, 1)
+    assert (prinplup.watched, prinplup.grants) == (20, 1)
+    # Die anderen beiden Bälle zählt Twitch noch nicht; das Modul darf deshalb weder
+    # auf sie warten noch Stillstand melden.
+    assert (ball2.watched, ball3.watched) == (0, 0)
+    assert sim.messages("kein Fortschritt") == []
+    sessions = sim.sessions()
+    assert [s["reason"] for s in sessions] == ["Sitzung beendet"], sim.text()
+    # 20 Pflichtminuten, dann läuft die Sitzung höchstens 8 Minuten aus.
+    assert 20 <= sessions[0]["minutes"] <= 30
+    sim.views()
+
+
+@pytest.mark.parametrize("inventory", ["unlocked", "selected_only"])
+def test_finished_great_ball_unlocks_a_line_and_the_module_selects_it(monkeypatch, inventory):
+    sim, twitch = _holiday(monkeypatch, inventory)
+
+    # Tag 3: der erste Ball und Pliprin werden fertig. Die Truhe liefert Mampfaxo,
+    # damit ist Relaxo frei. In derselben Sitzung beginnen der zweite Ball und
+    # Impoleon (gleiche, schon gewählte Linie), danach wählt das Modul Relaxos Linie.
+    sim.run(days=2, hours=2, coarse=True)
+
+    g = twitch.group
+    assert g("ball-1").claimed and g("prinplup").claimed, sim.text()
+    assert twitch.owned == ["piplup", "munchlax", "prinplup"]
+    assert twitch.selections == ["lane-snorlax"], sim.text()
+    assert (g("ball-2").grants, g("empoleon").grants, g("snorlax").grants) == (1, 1, 1)
+    assert g("ball-3").watched == 0
+    assert sim.messages("kein Fortschritt") == []
+
+
+def test_holiday_collection_completes_without_manual_action(monkeypatch):
+    # Härtere Variante: das Inventar führt von den Linien nur die gerade gewählte.
+    sim, twitch = _holiday(monkeypatch, "selected_only")
+
+    # Rechnerisch: Bälle fertig an Tag 3, 5 und 7; die letzte Linie (ab Tag 7 frei)
+    # braucht drei Tage -> Tag 9. Ein Tag Reserve für wandernde Fenster.
+    sim.run(until=T0 + timedelta(days=10), coarse=True)
+
+    open_groups = [x.id for c in twitch.campaigns for x in c.groups if not x.claimed]
+    assert open_groups == [], sim.text()
+    assert sim.messages("kein Fortschritt") == []
+    sim.views()
+
+
+@pytest.mark.parametrize("inventory", ["unlocked", "selected_only"])
+def test_module_selects_a_line_once_its_prerequisite_arrives_and_rotates(monkeypatch, inventory):
+    day_start = T0 - timedelta(minutes=20)
+    lines = _lines(watched=20, grants=1, window=(day_start, day_start + timedelta(days=1)))
+    twitch = FakeTwitch(Clock(T0), [lines], [Channel("jc1")], owned=["piplup"],
+                        selection={TRACK: "lane-prinplup"}, inventory=inventory)
+    sim = Sim(monkeypatch, twitch)
+    prinplup, golduck = twitch.group("prinplup"), twitch.group("golduck")
+
+    sim.run(minutes=30)
+    assert twitch.selections == [] and sim.sessions() == []   # alles voll oder gesperrt
+
+    twitch.owned.append("psyduck")            # eine Truhe liefert Enton -> Entoron ist frei
+    sim.run(hours=1, minutes=30)
+    assert twitch.selections == ["lane-golduck"], sim.text()
+    assert (golduck.watched, golduck.grants) == (20, 1)
+    assert (prinplup.watched, prinplup.grants) == (20, 1)     # Stand bleibt beim Wechsel
+
+    # Am nächsten Tag läuft erst Pliprins Fenster ab, eine knappe Stunde später
+    # Entorons: zurück auf Pliprin, dann wieder auf Entoron.
+    sim.run(until=T0 + timedelta(hours=27), coarse=True)
+    assert twitch.selections == ["lane-golduck", "lane-prinplup", "lane-golduck"], sim.text()
+    assert (prinplup.grants, golduck.grants) == (2, 2)
+
+
+def test_session_moves_on_to_the_next_reward_then_ends_and_rests(monkeypatch):
+    poke = Campaign("camp-poke", "Poké Ball", [Group("poke", "Poke Ball", pool=("piplup",))],
+                    END, started=True)
+    chat = Campaign("camp-chat", "Chat Badge", [
+        Group("chat", "Chat Badge", minutes=40, days=1, badge="chat")], END)
+    xeno = Campaign("camp-xeno", "Xeno Drops", [
+        Group("xeno", "Xeno Emote", minutes=30, days=1, categories=("77",))], END, game="77")
+    twitch = FakeTwitch(Clock(T0), [poke, chat, xeno], [Channel("jc1"), Channel("g1", game="77")])
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(hours=3)
+
+    assert (twitch.group("poke").watched, twitch.group("poke").grants) == (20, 1)
+    assert twitch.group("chat").claimed and twitch.group("xeno").claimed, sim.text()
+    first, second = sim.sessions()
+    assert (first["channel"], second["channel"]) == ("jc1", "g1")
+    # Poke Ball und Chat Badge zählen in Just Chatting zugleich: 40 Minuten, nicht 60.
+    assert 40 <= first["minutes"] <= 50
+    assert len(sim.messages("Bleibe auf jc1 für Chat Badge")) == 1
+    assert 30 <= second["minutes"] <= 40
+    # Zwischen zwei Sitzungen liegt eine kurze Pause (30 bis 240 s).
+    # (der Leerlauf-Takt der Simulation ist 30 s)
+    assert 30 <= (second["start"] - first["end"]).total_seconds() < 270
+    assert sim.m.watch is None
+
+
+def test_channel_without_the_campaign_is_rejected_before_watching(monkeypatch):
+    xeno = Campaign("camp-xeno", "Xeno Drops", [
+        Group("xeno", "Xeno Emote", minutes=30, days=1, categories=("77",))], END, game="77")
+    other = Campaign("camp-other", "Xeno Sub Badge", [
+        Group("other", "Sub Badge", minutes=0, days=1, subs=1, categories=("77",))], END, game="77")
+    # g_bad steht vorn im eigenen Pool, hat aber keine Drops aktiviert: sein
+    # Kanal-Fortschritt führt nur die Sub-Kampagne, nicht die Schau-Belohnung.
+    twitch = FakeTwitch(Clock(T0), [xeno, other], [
+        Channel("g_bad", game="77", viewers=5000, drops=False, only=("camp-other",)),
+        Channel("g_ok", game="77", viewers=100)])
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(hours=1)
+
+    assert twitch.minutes_on("g_bad") == 0, sim.text()
+    assert len(sim.messages("g_bad führt die Kampagne nicht")) == 1
+    assert twitch.group("xeno").claimed
+    assert [s["channel"] for s in sim.sessions()] == ["g_ok"]
+
+
+def test_reward_that_never_counts_is_paused_and_stays_paused_after_a_restart(monkeypatch):
+    frozen = Campaign("camp-frozen", "Frozen Drops", [
+        Group("frozen", "Frozen Emote", minutes=30, days=1, categories=("77",), counts=False)],
+        END, game="77")
+    twitch = FakeTwitch(Clock(T0), [frozen], [Channel("s1", game="77"), Channel("s2", game="77")])
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(hours=1)
+
+    # Erst der andere Kanal, beim zweiten Fehlschlag Pause: zweimal 8 Minuten.
+    assert [s["channel"] for s in sim.sessions()] == ["s1", "s2"], sim.text()
+    assert [s["reason"] for s in sim.sessions()] == ["stalled", "stalled"]
+    assert 14 <= len(twitch.minute_log) <= 18
+    assert len(sim.messages("-> anderer Kanal")) == 1
+    assert len(sim.messages("pausiert")) == 1
+
+    sim.restart()
+    sim.run(hours=2)
+
+    assert [s["channel"] for s in sim.sessions()] == ["s1", "s2"], sim.text()
+    warnings = [a["text"] for a in sim.m.status()["alerts"] if a["level"] == "warn"]
+    assert any("Frozen Emote zählte auf zwei Kanälen nicht" in t for t in warnings)
+
+
+def test_restart_in_the_middle_of_a_session_continues_the_same_day(monkeypatch):
+    sim, twitch = _holiday(monkeypatch)
+    sim.run(minutes=10)
+    assert 8 <= twitch.group("ball-1").watched <= 10
+
+    sim.restart()
+    sim.run(hours=2)
+
+    ball1 = twitch.group("ball-1")
+    assert (ball1.watched, ball1.grants) == (20, 1)
+    # Der Neustart kostet keine Schauzeit: zusammen weiter rund 20 Minuten plus Auslaufen.
+    assert 20 <= len(twitch.minute_log) <= 31, sim.text()
+
+
+FALLOUT = "506246"
+
+
+def _sub_world(monkeypatch, sub_counts):
+    """Zwei Kampagnen mit Sub-Belohnung in derselben Kategorie."""
+    pets = Campaign("camp-pets", "Fallout 76: World Pets", [
+        Group("pets-sub", "Pet", minutes=0, days=1, subs=1, categories=(FALLOUT,), badge="pet")],
+        END, game=FALLOUT)
+    dog = Campaign("camp-dog", "Fallout 76 Dog Badge", [
+        Group("dog-sub", "Dog Badge", minutes=0, days=1, subs=1, categories=(FALLOUT,),
+              badge="dog")], END, game=FALLOUT)
+    twitch = FakeTwitch(Clock(T0), [pets, dog], [Channel("fo1", game=FALLOUT)],
+                        sub_counts=sub_counts)
+    return Sim(monkeypatch, twitch), twitch
+
+
+def test_sub_that_counts_for_two_campaigns_is_measured(monkeypatch):
+    sim, twitch = _sub_world(monkeypatch, "all")
+    sim.run(minutes=20)
+    assert sim.m.sub_advice()["verified"] is False
+
+    twitch.subscribe(FALLOUT)
+    sim.run(minutes=20)
+
+    advice = sim.m.sub_advice()
+    assert (advice["verified"], advice["measure"]["state"]) == (True, "multi"), sim.text()
+    assert len(sim.messages("Sub erkannt: zählt für 2 Kampagnen zugleich")) == 1
+
+
+def test_sub_that_counts_for_one_campaign_is_measured_after_checking_the_other(monkeypatch):
+    sim, twitch = _sub_world(monkeypatch, "first")
+    sim.run(minutes=20)
+
+    twitch.subscribe(FALLOUT)
+    sim.run(minutes=20)
+
+    measure = sim.m.sub_advice()["measure"]
+    assert measure["state"] == "single", sim.text()
+    assert [c["name"] for c in measure["events"][-1]["not_counted"]] == ["Fallout 76 Dog Badge"]
+    # Die Nachprüfung kostet genau eine Kanal-Abfrage.
+    checks = [t for t, op in twitch.ops if op == "DropChannelCampaignsProgress" and t >= T0 + timedelta(minutes=20)]
+    assert len(checks) == 1
+
+
+def test_sub_measurement_is_still_shown_after_a_restart(monkeypatch):
+    sim, twitch = _sub_world(monkeypatch, "all")
+    sim.run(minutes=20)
+    twitch.subscribe(FALLOUT)
+    sim.run(minutes=20)
+
+    sim.restart()
+    sim.run(minutes=10)
+
+    assert sim.m.sub_advice()["measure"]["state"] == "multi"
+    assert len(sim.messages("Sub erkannt")) == 1          # nach dem Neustart nicht noch einmal

@@ -364,9 +364,13 @@ CI-Workflows grün, beide Container auf Unraid laufen mit den aktuellen Images.
 
 ## Betrieb / Wartung
 
-- **Update-Prozedur** wie beim Manager (siehe UNRAID.md + Memory): push auf
-  `master` → CI baut → auf Unraid `docker pull` + Container neu erstellen.
-  Für die Webseite: Image `…:webredeem`, Env `MANAGER_URL=http://192.168.178.60:8844`,
+- **Update-Prozedur Manager (seit 2026-12-13):** push auf `master` → CI baut →
+  `bin/rollout.sh` (rollt nur aus, wenn kein Account läuft, und prüft danach Tunnel,
+  Ports und Startlog). Nur Quest-Modul oder Frontend geändert: `bin/quest-hot.sh`
+  (kein Neustart der Accounts). Ohne Zutun erstellt Unraids Auto-Update den Container
+  täglich um 06:45 Uhr aus dem neuesten Image neu. Details im Abschnitt vom 13.12. mittags.
+- **Update-Prozedur Webseite:** push auf `master` → CI baut → auf Unraid `docker pull` +
+  Container neu erstellen. Image `…:webredeem`, Env `MANAGER_URL=http://192.168.178.60:8844`,
   `REDEEM_TOKEN` (liegt in `/mnt/user/appdata/twitch-miner-manager/webredeem_token`),
   `-p 8822:8080`. dockerMan-Template `my-twitch-miner-webredeem.xml` +
   Autostart sind eingerichtet.
@@ -398,8 +402,9 @@ Zehn Punkte, alle per Schalter im Reiter „Einstellungen“ (Karte „Automatik
 4. **Mehrtages-Belohnungen zuerst** (`QUEST_FRESH_FIRST`, `campaign_rank`): vor einmaligen,
    außer Frist < 48 h; Reihenfolge von Hand geht vor.
 5. **Sub-Ratgeber** (`GET /api/quest/subs`, `sub_advice`): Kategorien nach Zahl offener
-   Sub-Belohnungen. Mehrfach-Anrechnung eines Subs ist NICHT gemessen.
-6. **Zustand dauerhaft** (`QUEST_STATE`): Sperren, schlechte Kanäle, Stillstände.
+   Sub-Belohnungen. Ob ein Sub mehrfach zählt, misst das Modul seit 13.12. mittags selbst mit.
+6. **Zustand dauerhaft** (`QUEST_STATE`): Sperren, schlechte Kanäle, Stillstände. Das Laden
+   funktionierte erst ab dem Fix vom 13.12. mittags (siehe unten).
 7. **Linien-Reihenfolge** (`track_lines`, `PUT /api/quest/lines`, Karte im Reiter Kampagnen):
    automatisch begonnene zuerst, dann kürzeste; von Hand per Pfeil.
 8. **Streak-Kanäle bevorzugen** (`QUEST_STREAK_CHANNELS`): live Streak-Kanäle kommen in den Pool.
@@ -415,8 +420,8 @@ Messungen zu den Great Balls (drei gleiche Belohnungen einer Kampagne):
   von selbst (Fortschritt > 0).
 - Bälle werden nicht „geöffnet“; Hype-Truhe ist nur eine Animation.
 - Emote-Kisten aus Subs wurden im Regelbetrieb automatisch geöffnet (3 Stück).
-- Pliprin-Linie hat der Nutzer selbst im Chat gewählt; Linienwahl durchs Modul bei der
-  Holiday-Kampagne weiter ungeprüft.
+- Pliprin-Linie hat der Nutzer selbst im Chat gewählt; die Linienwahl durchs Modul wurde am
+  13.12. mittags live geprüft (siehe unten).
 
 Geprüft: 77 Tests, Ablauf-Simulation (Scratch), tsc/vite, Live-Seite Desktop+Mobil ohne
 JS-Fehler, Tunnel nach Recreate. Ungeprüft im Echtbetrieb: Auslaufen/Pause über mehrere
@@ -427,4 +432,80 @@ nur die gewählte Linie. Entoron/Lahmus/Relaxo/Impoleon tauchten nur auf, solang
 geschaute Kanal ein Just-Chatting-Kanal war – nach einem Spiele-Kanal fehlten sie und wären
 nie gewählt worden. `parse_campaigns` nimmt Linien-Gruppen (mit `track`) jetzt immer aus der
 Kampagnenliste dazu. Live geprüft: alle fünf Linien stehen in der Karte.
-Offen: Ablauf-Simulation liegt nur im Scratchpad, gehört als Test ins Repo.
+Die Ablauf-Simulation ist seit 13.12. mittags ein fester Test (siehe unten).
+
+## 2026-12-13 mittags: Nachbesserung (Simulation als Test, Einzel-Neuladen, Sub-Messung, Linien-Test)
+
+**1. Ablauf-Simulation als fester Test.** `tests/questsim.py` stellt Twitch auf GQL- und
+HTTP-Ebene nach (Inventar, Kanal-Fortschritt, Kampagnenliste, Verzeichnis, Linien-Auswahl,
+Player-Events) und fälscht die Uhr; Manager, Parser, Planer und Datenbank laufen echt
+(`tests/conftest.py` legt die DB in ein Wegwerf-Verzeichnis, nie in `data/`).
+`tests/test_quest_flow.py` spielt damit ganze Tage: Holiday-Kampagne über 10 Tage, Linien-
+Wechsel nach Freischaltung, Bündeln/Auslaufen/Pause, Vorab-Prüfung, Stillstand mit Neustart,
+Neustart mitten in der Sitzung, Sub-Messung. Aufruf: `.venv/bin/python -m pytest tests`
+(gut 30 s; `tests/test_bin_scripts.py` prüft die beiden Skripte aus Punkt 2 gegen Attrappen
+für ssh, curl und gh). Die Zählregeln des nachgestellten Twitch sind die Messungen aus diesem Dokument;
+eine GQL-Operation, die das Fake nicht kennt, lässt den Test absichtlich scheitern.
+Gegenprobe: Mit zurückgedrehtem Fix von 01:47 Uhr wird der Linien-Test rot.
+
+Was die Simulation gleich gefunden hat:
+- **Zustand überstand Neustarts nie** (seit 913c3c3): `_state_dump` schrieb `isoformat()`,
+  `_load_state` las mit `quest._parse_dt` (nur Twitchs Schreibweise) und verwarf jeden
+  Eintrag still. Sperren, schlechte Kanäle und Stillstands-Pausen waren nach jedem Recreate
+  weg. Behoben (`quest.from_iso`).
+- **Leere Kanal-Antwort als „nicht verfügbar" gewertet:** Kanäle ohne aktivierte Drops
+  liefern einen leeren Kanal-Fortschritt (live nachgemessen). `_probe` sperrte die
+  Belohnung dann 6 h. Fix folgt als erster Einsatz des Einzel-Neuladens (Punkt 2).
+
+Nebenbei: `quest.get_config` liest alle Einstellungen in einer Abfrage statt in gut 30
+(lief in jedem 5-Sekunden-Tick); die Tarn-Kanäle werden nur noch geladen, wenn der eigene
+Pool leer ist. Uhr-Zugriffe des Managers laufen über `_now()`/`_local_now()`, eine
+Schleifenrunde ist `_cycle()`.
+
+**2. Weniger Neustarts.** Entscheidung des Nutzers (13.12.): Regel + Einzel-Neuladen.
+- `bin/rollout.sh`: volles Ausrollen (wartet auf den Image-Build, `update_container`,
+  danach Pflicht-Prüfungen: Image-Stand, NET_ADMIN/tun, Ports, Startlog, WireGuard-Handshake,
+  Mullvad-Gateway). Rollt nur aus, wenn kein Account läuft; `--wait` wartet darauf, `--force`
+  übergeht es, `--check` macht nur die Prüfungen. Meidet 10:00 Uhr (CA-Auto-Update) und
+  Mo 04:00–05:00 Uhr (Appdata-Backup).
+- `bin/quest-hot.sh`: tauscht `backend/quest.py`, `backend/quest_manager.py` und das gebaute
+  Frontend im laufenden Container und lädt das Quest-Modul neu; die Miner-Prozesse laufen
+  weiter. Nur für gepushte Stände und nur, wenn sich seit dem laufenden Stand nichts anderes
+  geändert hat (sonst Abbruch mit Verweis auf `rollout.sh`). Übersetzt den Code vorher mit
+  dem Python des Containers; lädt er nicht, kommen die alten Dateien zurück.
+- Mechanik: `backend/quest_reload.py` (`reload()` hält den Manager an, lädt beide Module
+  neu, startet einen frischen Manager; bei Fehlern läuft der alte Code weiter),
+  `POST /api/quest/reload`, `GET /api/quest/runtime`. Router und `main.py` holen den Manager
+  bei jedem Aufruf frisch (`qm.quest_manager`). Der laufende Stand steht im Reiter
+  Einstellungen ganz unten (Image-Commit aus `IMAGE_REV`, nachgeladener Commit aus
+  `/app/HOT_REV`).
+- Grenzen: Router, Modelle, andere Module und Abhängigkeiten brauchen weiter ein volles
+  Ausrollen. Bis zum nächsten Neuerstellen weicht der laufende Code vom Image ab.
+- Falle: `self._stop = threading.Event()` verdeckt `threading.Thread._stop`; `join()` und
+  `is_alive()` werfen dann `TypeError`. Im QuestManager heißt das Event jetzt `_halt`. Die
+  anderen Manager (heist, chat_redeem, web_redeem, proxy_monitor, manager) haben dasselbe
+  Muster, werden aber nirgends gejoint.
+
+**3. Linien-Wahl live geprüft (13.12., 12:12 Uhr).** Über `POST /api/quest/select` auf
+Entorons Linie und zurück auf Pliprin. Twitch nimmt die Auswahl auch für eine gesperrte
+Linie an; Pliprins Stand (20 min, Tag 1/3, Fenster bis 23:34 UTC) blieb in Inventar und
+Kanal-Fortschritt unverändert. Alle Linien (auch Alpollo/Gengar aus „Pokemon Evolutions")
+hängen am selben Track `pokemon#aebee668-…`. Offen bleibt nur, ob auf einer frisch
+freigeschalteten Linie die Minuten zählen; das zeigt sich, wenn der erste Great Ball fertig
+ist (Entoron, Lahmus und Relaxo brauchen Enton, Flegmon und Mampfaxo aus den Truhen).
+Den Planer-Teil (Freischaltung erkennen, Linie wählen, täglich rotieren) deckt die Simulation.
+
+**4. Sub-Messung.** Das Modul kauft weiter keine Subs. Es merkt sich die Sub-Zähler, die
+Twitch im Inventar und im Kanal-Fortschritt mitliefert (`currentSubs`, je Kampagne ein
+Zähler für alle Stufen, `null` statt 0, fertige Stufen stehen als `CLAIMABLE`), und wertet
+aus, was sich nach einem Sub bewegt (`quest.sub_observe`, Zustand in `QUEST_SUB_MEASURE`):
+- zwei Kampagnen derselben Kategorie steigen zugleich: „mehrfach",
+- eine vergleichbare Kampagne bleibt stehen: „einfach" (oder der Kanal nimmt dort nicht teil),
+- steht die Vergleichs-Kampagne nicht im Inventar, sieht das Modul einmal über einen Kanal
+  ihrer Kategorie nach (`_sub_check`, höchstens drei Versuche).
+Verglichen wird nur mit Kampagnen, deren Kategorien die der zählenden Kampagne umfassen und
+die noch nicht fertig sind; kanalgebundene Sub-Belohnungen und Spielgegenstände ohne
+verknüpftes Spielkonto bleiben außen vor. Eine Probe mit echten Twitch-Antworten (13.12.)
+ergab ohne Sub keine Meldung und für beide gedachten Fälle den richtigen Text. Ergebnis in `GET /api/quest/subs` (`measure`) und im Sub-Ratgeber
+statt „nicht gemessen". Grenze: Zwei Subs zwischen zwei Abfragen (1 bis 5 min) lassen sich
+von einem doppelt gezählten nicht unterscheiden.
