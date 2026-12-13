@@ -436,6 +436,12 @@ Die Ablauf-Simulation ist seit 13.12. mittags ein fester Test (siehe unten).
 
 ## 2026-12-13 mittags: Nachbesserung (Simulation als Test, Einzel-Neuladen, Sub-Messung, Linien-Test)
 
+**Ausgerollt:** 13:14 Uhr `08a75b0` mit `bin/rollout.sh` (kein Account lief, alle Prüfungen
+grün). 13:16 Uhr `e7d1431` (Punkt 5) mit `bin/quest-hot.sh` nachgeladen: Container und der
+inzwischen gestartete Miner-Prozess liefen weiter (Startzeit und Prozess-ID unverändert).
+Beide Image-Builds sind grün; Unraids Auto-Update erstellt den Container am 14.12. um
+06:45 Uhr aus `e7d1431` neu, damit ist die Abweichung zwischen Image und laufendem Code weg.
+
 **1. Ablauf-Simulation als fester Test.** `tests/questsim.py` stellt Twitch auf GQL- und
 HTTP-Ebene nach (Inventar, Kanal-Fortschritt, Kampagnenliste, Verzeichnis, Linien-Auswahl,
 Player-Events) und fälscht die Uhr; Manager, Parser, Planer und Datenbank laufen echt
@@ -455,7 +461,7 @@ Was die Simulation gleich gefunden hat:
   weg. Behoben (`quest.from_iso`).
 - **Leere Kanal-Antwort als „nicht verfügbar" gewertet:** Kanäle ohne aktivierte Drops
   liefern einen leeren Kanal-Fortschritt (live nachgemessen). `_probe` sperrte die
-  Belohnung dann 6 h. Fix folgt als erster Einsatz des Einzel-Neuladens (Punkt 2).
+  Belohnung dann 6 h. Behoben in `e7d1431` (Punkt 5).
 
 Nebenbei: `quest.get_config` liest alle Einstellungen in einer Abfrage statt in gut 30
 (lief in jedem 5-Sekunden-Tick); die Tarn-Kanäle werden nur noch geladen, wenn der eigene
@@ -509,3 +515,23 @@ verknüpftes Spielkonto bleiben außen vor. Eine Probe mit echten Twitch-Antwort
 ergab ohne Sub keine Meldung und für beide gedachten Fälle den richtigen Text. Ergebnis in `GET /api/quest/subs` (`measure`) und im Sub-Ratgeber
 statt „nicht gemessen". Grenze: Zwei Subs zwischen zwei Abfragen (1 bis 5 min) lassen sich
 von einem doppelt gezählten nicht unterscheiden.
+
+**5. Zwei Fehler aus der Simulation (`e7d1431`, per Einzel-Neuladen ausgerollt).**
+- Linien begonnener Kampagnen: `_refresh` nahm eine Kampagne nur als Vorlage aus der
+  Kampagnenliste, wenn sie von Hand, per Spiel oder per Auto-Freigabe freigegeben war. Lief
+  sie nur, weil sie begonnen wurde, fehlten ihre nicht gewählten Linien und wurden nie gewählt.
+  Jetzt zählt „steht im Inventar" mit.
+- Leere Kanal-Antwort: gilt in `_probe` nicht mehr als „nicht verfügbar"; die Probe wird nach
+  30 Minuten wiederholt.
+
+**Offen nach diesem Stand:**
+- Sub-Messung: ein Ergebnis gibt es erst mit dem nächsten Sub in einer Kategorie mit zwei
+  Kampagnen (z. B. Fallout 76).
+- Linien: Zählen die Minuten auf einer frisch freigeschalteten Linie? Zeigt sich, wenn der
+  erste Great Ball fertig ist (rechnerisch 15.12.).
+- Probe: Ein einzelner Kanal bleibt die Auskunft für „nicht verfügbar". Manche Kanäle führen
+  nur einen Teil der Kampagnen ihrer Kategorie (am 13.12. ein Fallout-Kanal nur mit der
+  Schau-Kampagne); fehlt dort eine Schau-Belohnung, sperrt das Modul sie weiter 6 h.
+- Anzeige: Warten zwei Great Balls auf den laufenden, nennt die Kopfzeile „weiter in 59 min"
+  (Platzhalter in `plan`), obwohl es erst mit dem nächsten Fensterende weitergeht.
+- Die anderen Manager tragen noch ein Event namens `_stop` (siehe Punkt 2, Falle).
