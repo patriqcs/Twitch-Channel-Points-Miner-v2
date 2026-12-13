@@ -448,7 +448,8 @@ class QuestManager(threading.Thread):
     def _retarget(self, lane, now):
         w = self.watch
         window_open = lane.window_end is not None and now < lane.window_end
-        minutes0 = lane.minutes if window_open else 0
+        # Einmalige Belohnungen haben kein Tagesfenster: ihr Stand gilt immer.
+        minutes0 = lane.minutes if (window_open or lane.repeat_times <= 1) else 0
         if w["group_id"] != lane.group_id:
             self._log(f"Bleibe auf {w['channel']} für {quest.german_name(lane.name)} "
                       f"— Tag {lane.grants + 1}/{lane.repeat_times}, "
@@ -1056,7 +1057,8 @@ class QuestManager(threading.Thread):
         # Minutenstand zählt nur, solange das Fenster noch offen ist; ein
         # abgelaufenes Fenster zeigt bis zum nächsten Refresh den alten Stand.
         window_open = lane.window_end is not None and now < lane.window_end
-        minutes0 = lane.minutes if window_open else 0
+        # Einmalige Belohnungen haben kein Tagesfenster: ihr Stand gilt immer.
+        minutes0 = lane.minutes if (window_open or lane.repeat_times <= 1) else 0
         self.watch = {
             "lane": lane.lane, "key": lane.key, "group_id": lane.group_id,
             "lane_name": lane.name, "channel": channel,

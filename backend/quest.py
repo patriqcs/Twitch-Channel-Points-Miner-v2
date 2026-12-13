@@ -397,9 +397,11 @@ def parse_campaigns(data: dict, now: "datetime | None" = None,
     Gruppen von Kampagnen, die schon im Inventar sind.
 
     seeds: freigegebene Kampagnen aus der Kampagnenliste (`GQL_DISCOVERY`). Sie
-    werden nur genommen, solange die Kampagne im Inventar noch fehlt, damit das
-    Modul sie anstoßen kann; sobald Twitch sie im Inventar führt, gilt nur noch
-    der echte Stand von dort."""
+    werden genommen, solange die Kampagne im Inventar noch fehlt, damit das Modul
+    sie anstoßen kann. Steht die Kampagne im Inventar, gilt für Gruppen ohne
+    Lane-Auswahl nur der Stand von dort. Linien-Gruppen (Entoron neben Pliprin)
+    führt das Inventar aber erst, wenn ihre Linie gewählt wurde – die kommen
+    weiter aus der Liste, sonst würde das Modul sie nie wählen."""
     now = now or datetime.now(timezone.utc)
     lanes = []
     seen_groups = set()
@@ -409,7 +411,7 @@ def parse_campaigns(data: dict, now: "datetime | None" = None,
     inventory_ids = {c.get("id") for c in in_inventory}
     sources = [(c, "inv") for c in in_inventory]
     sources += [(c, "extra") for c in extra or []]
-    sources += [(c, "seed") for c in seeds or [] if c.get("id") not in inventory_ids]
+    sources += [(c, "seed") for c in seeds or []]
     for camp, kind in sources:
         is_extra = kind == "extra"
         if (camp.get("status") or "").upper() == "EXPIRED":
@@ -423,6 +425,8 @@ def parse_campaigns(data: dict, now: "datetime | None" = None,
             if g.get("id") in seen_groups:
                 continue
             if kind == "seed" and not _seedable(camp, g, now):
+                continue
+            if kind == "seed" and camp.get("id") in inventory_ids and not g.get("track"):
                 continue
             lane = _lane_from_group(camp, g)
             if lane is not None:

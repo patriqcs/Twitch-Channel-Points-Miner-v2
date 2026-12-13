@@ -913,3 +913,15 @@ def test_sub_advice_groups_categories_serving_the_same_rewards():
     adv = quest.sub_advice(views)
     assert adv[0]["categories"] == ["Fallout 76"] and adv[0]["count"] == 2
     assert adv[1]["count"] == 1 and adv[1]["subs"] == 2   # günstigste Variante
+
+
+def test_parse_campaigns_seeds_unlisted_lines_of_a_started_campaign():
+    # Inventar führt nur die gewählte Linie (Pliprin); Entoron derselben Kampagne
+    # muss aus der Liste kommen, sonst wählt das Modul die Linie nie.
+    inv = _inventory([_group("Prinplup", "l-pip", grants=1)])
+    listed = _listed("camp-1", "Pokemon Evolutions",
+                     [_group("Prinplup", "l-pip"), _group("Golduck", "l-duck")])
+    lanes = quest.parse_campaigns(inv, now=NOW, seeds=[listed])
+    by = {l.name: l for l in lanes}
+    assert by["Prinplup"].seed is False and by["Prinplup"].grants == 1
+    assert by["Golduck"].seed is True and by["Golduck"].lane == "l-duck"
