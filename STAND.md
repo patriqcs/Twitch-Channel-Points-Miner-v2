@@ -421,3 +421,10 @@ Messungen zu den Great Balls (drei gleiche Belohnungen einer Kampagne):
 Geprüft: 77 Tests, Ablauf-Simulation (Scratch), tsc/vite, Live-Seite Desktop+Mobil ohne
 JS-Fehler, Tunnel nach Recreate. Ungeprüft im Echtbetrieb: Auslaufen/Pause über mehrere
 Sitzungen, Vorab-Prüfung bei Kanälen ohne Drops, Streak-Kanal-Wahl, Banner im Fehlerfall.
+
+Nachtrag 01:47 Uhr (Fix nach Ausrollen): Das Inventar führt bei einer begonnenen Kampagne
+nur die gewählte Linie. Entoron/Lahmus/Relaxo/Impoleon tauchten nur auf, solange der zuletzt
+geschaute Kanal ein Just-Chatting-Kanal war – nach einem Spiele-Kanal fehlten sie und wären
+nie gewählt worden. `parse_campaigns` nimmt Linien-Gruppen (mit `track`) jetzt immer aus der
+Kampagnenliste dazu. Live geprüft: alle fünf Linien stehen in der Karte.
+Offen: Ablauf-Simulation liegt nur im Scratchpad, gehört als Test ins Repo.
