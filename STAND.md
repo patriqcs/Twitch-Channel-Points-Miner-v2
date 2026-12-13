@@ -385,14 +385,39 @@ CI-Workflows grün, beide Container auf Unraid laufen mit den aktuellen Images.
 3. Optional: Items/Cooldowns nach den ersten Live-Erfahrungen nachjustieren
    (zusätzlich gelten die Cooldowns der Seite „Einlösen" pro Account/global).
 
-## 2026-12-13 nachts: gleiche Belohnungen zählen nacheinander (14e537b)
+## 2026-12-13 nachts: Ausbaustufe 3 (913c3c3, Korrektur danach) – ausgerollt 01:09 Uhr
 
-- Nach drei Subs liegen drei „Great Ball“ (je 20 min an 3 Tagen) in einer Kampagne.
-  Gemessen: Twitch zählt davon nur einen zurzeit und sucht ihn selbst aus; ein Ball
-  einer anderen Kampagne (Poké Ball) zählt gleichzeitig mit.
-- `quest.twins` / `quest.counting_twin`: die Sitzung hängt sich an den zählenden
-  Zwilling um, statt Stillstand zu melden; `forecast` rechnet Zwillinge nacheinander.
-- Bälle werden nicht „geöffnet“: der Inhalt (Abzeichen) kommt mit dem dritten vollen Tag.
-- Hype-Truhe (Hype Train) ist im Client nur eine Animation, die Belohnung ist schon
-  vergeben; keine Automatik nötig.
+Zehn Punkte, alle per Schalter im Reiter „Einstellungen“ (Karte „Automatik“), Standard an:
+
+1. **Natürliches Schauverhalten** (`QUEST_HUMANIZE`): Sitzung läuft nach dem Tagesziel 1,5–8 min
+   aus (`watch["free"]`, `_keep_free`), danach 30–240 s Pause (`_rest_until`).
+2. **Kanal-Vorabprüfung** (`QUEST_PRECHECK`, `_precheck`): `DropChannelCampaignsProgress` des
+   Kanals muss die Gruppe führen; nach 3 Ablehnungen in Folge für die Belohnung ausgesetzt.
+3. **Bündeln** (`QUEST_BUNDLE`): `bundle_score`/`rank_categories` wählen Kanal/Kategorie, in der
+   am meisten mitzählt; nach einem Tagesziel wird die Sitzung umgehängt (`_retarget`).
+4. **Mehrtages-Belohnungen zuerst** (`QUEST_FRESH_FIRST`, `campaign_rank`): vor einmaligen,
+   außer Frist < 48 h; Reihenfolge von Hand geht vor.
+5. **Sub-Ratgeber** (`GET /api/quest/subs`, `sub_advice`): Kategorien nach Zahl offener
+   Sub-Belohnungen. Mehrfach-Anrechnung eines Subs ist NICHT gemessen.
+6. **Zustand dauerhaft** (`QUEST_STATE`): Sperren, schlechte Kanäle, Stillstände.
+7. **Linien-Reihenfolge** (`track_lines`, `PUT /api/quest/lines`, Karte im Reiter Kampagnen):
+   automatisch begonnene zuerst, dann kürzeste; von Hand per Pfeil.
+8. **Streak-Kanäle bevorzugen** (`QUEST_STREAK_CHANNELS`): live Streak-Kanäle kommen in den Pool.
+9. **Sammlungs-Historie** (`QUEST_HISTORY`, `_remember`): Datum/Kampagne für alles ab jetzt.
+10. **Störungs-Banner** (`status.alerts`): Fehler > 10 min, Stillstands-Pausen, 30 min ohne
+    gezählte Minute, Frist in Gefahr.
+
+Messungen zu den Great Balls (drei gleiche Belohnungen einer Kampagne):
+- Ein Ball anderer Kampagne/Linie zählt gleichzeitig mit (Poké Ball, Pliprin).
+- Der zweite Great Ball zählt NICHT, solange der erste läuft (18 min auf zwei Kanälen bei 0,
+  während Pliprin dort zählte) -> `twin_queued`: unberührte Zwillinge warten, bis der laufende
+  ganz fertig ist. Rechnerisch 3 x gut 2 Tage. Zählt Twitch doch früher, öffnet die Regel
+  von selbst (Fortschritt > 0).
+- Bälle werden nicht „geöffnet“; Hype-Truhe ist nur eine Animation.
 - Emote-Kisten aus Subs wurden im Regelbetrieb automatisch geöffnet (3 Stück).
+- Pliprin-Linie hat der Nutzer selbst im Chat gewählt; Linienwahl durchs Modul bei der
+  Holiday-Kampagne weiter ungeprüft.
+
+Geprüft: 77 Tests, Ablauf-Simulation (Scratch), tsc/vite, Live-Seite Desktop+Mobil ohne
+JS-Fehler, Tunnel nach Recreate. Ungeprüft im Echtbetrieb: Auslaufen/Pause über mehrere
+Sitzungen, Vorab-Prüfung bei Kanälen ohne Drops, Streak-Kanal-Wahl, Banner im Fehlerfall.
