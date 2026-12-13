@@ -338,6 +338,7 @@ export interface QuestLane {
   pool: { name: string; thumbnail: string; badge_set: string }[];
   selected: boolean;
   day_complete: boolean;
+  queued?: boolean;
   ready_at: string | null;
   blocked_until: string | null;
   seed: boolean;

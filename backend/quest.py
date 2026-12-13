@@ -1105,6 +1105,16 @@ def twins(lane: Lane, other: Lane) -> bool:
             and other.required_minutes == lane.required_minutes)
 
 
+def twin_queued(lane: Lane, lanes: list) -> bool:
+    """Noch nicht begonnener Zwilling, während ein anderer läuft. Gemessen am
+    13.12.2026: Twitch zählt den zweiten Great Ball erst, wenn der erste ganz
+    fertig ist (alle 3 Tage) – vorher bleiben 18 Minuten Zuschauen bei 0."""
+    if lane.grants or lane.minutes:
+        return False
+    return any(twins(lane, o) and not lane_done(o) and (o.grants or o.minutes)
+               for o in lanes)
+
+
 def counting_twin(lane: Lane, lanes: list, seen: dict):
     """Der Zwilling von `lane`, dessen Minuten seit `seen` (group_id -> Minuten)
     gestiegen sind: Twitch zählt gerade ihn statt der geschauten Lane."""
@@ -1192,6 +1202,9 @@ def plan(lanes: list, selected_lane, now: datetime, priority: list,
     for lane in lanes:
         r = ready_at(lane, now)
         if r is None:
+            continue
+        if twin_queued(lane, lanes):
+            waits.append(now + timedelta(hours=1))   # kommt dran, wenn der laufende fertig ist
             continue
         until = blocked.get(lane.key)
         if until is not None and until > now:

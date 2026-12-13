@@ -1028,6 +1028,7 @@ class QuestManager(threading.Thread):
         self._bad_channels = {k: v for k, v in self._bad_channels.items() if v > now0}
         bad = set(self._bad_channels)
         open_lanes = [l for l in self.lanes if l.enabled and not l.locked
+                      and not quest.twin_queued(l, self.lanes)
                       and (quest.ready_at(l, now0) or now0 + timedelta(days=1)) <= now0]
         chosen = set(self.selected.values())
 
@@ -1318,7 +1319,8 @@ class QuestManager(threading.Thread):
                             f"Seit {int(idle)} min auf {w['channel']} ohne gezählte Minute."})
         try:
             late = [quest.german_name(l.name) for l in self.lanes
-                    if l.enabled and (self._forecast_view(now).get(l.group_id) or {}).get("late")]
+                    if l.enabled and l.preconditions_met and not l.locked and l.checked
+                    and (self._forecast_view(now).get(l.group_id) or {}).get("late")]
         except Exception:  # noqa: BLE001
             late = []
         if late:
@@ -1336,6 +1338,7 @@ class QuestManager(threading.Thread):
             d = l.to_dict()
             d["selected"] = (l.lane == selected)
             d["day_complete"] = quest.day_complete(l, now)
+            d["queued"] = quest.twin_queued(l, self.lanes)
             r = quest.ready_at(l, now)
             d["ready_at"] = r.isoformat() if r else None
             b = self.blocked.get(l.key)

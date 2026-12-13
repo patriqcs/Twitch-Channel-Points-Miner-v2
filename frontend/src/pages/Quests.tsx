@@ -67,6 +67,7 @@ function groupStatus(g: QuestGroup, now: number): { label: string; tone: string;
       if (p?.blocked_until) return { label: `pausiert, weiter ${fmtIn(p.blocked_until, now)}`, tone: "text-amber-400", icon: "⏸" };
       return { label: `heute voll, weiter ${fmtIn(p?.ready_at, now)}`, tone: "text-amber-300", icon: "🌙" };
     case "ready":
+      if (p?.queued) return { label: "kommt nach dem laufenden dran", tone: "text-zinc-400", icon: "⏭" };
       if (p?.selected) return { label: "ausgewählt", tone: "text-sky-300", icon: "🎯" };
       if (!g.checked) return { label: "Stand wird geprüft", tone: "text-zinc-400", icon: "…" };
       return { label: "bereit", tone: "text-zinc-300", icon: "▶" };

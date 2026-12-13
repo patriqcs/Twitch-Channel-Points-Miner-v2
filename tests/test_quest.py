@@ -822,9 +822,21 @@ def test_forecast_counts_identical_rewards_one_after_another():
     lanes = _balls()
     f = quest.forecast(lanes, NOW, datetime(2026, 11, 4, 21, 0), [], [], 0, None, 0)
     etas = sorted(datetime.fromisoformat(v["eta"]) for v in f.values())
-    # je Tag 3 x 20 min nacheinander: der letzte Ball ist 40 min nach dem ersten fertig
-    assert timedelta(minutes=35) <= etas[2] - etas[0] <= timedelta(minutes=45)
-    assert timedelta(days=2) < etas[2] - NOW < timedelta(days=2, hours=2)
+    # der zweite Ball beginnt erst, wenn der erste ganz fertig ist: je gut 2 Tage
+    assert timedelta(days=2) < etas[0] - NOW < timedelta(days=2, hours=1)
+    assert timedelta(days=2) < etas[1] - etas[0] < timedelta(days=2, hours=2)
+    assert timedelta(days=6) < etas[2] - NOW < timedelta(days=6, hours=6)
+
+
+def test_plan_skips_untouched_twins_while_one_is_running():
+    a, b, c = _balls()
+    a.minutes, a.grants = 20, 1
+    a.window_end = NOW + timedelta(hours=20)
+    assert quest.twin_queued(b, [a, b, c]) and not quest.twin_queued(a, [a, b, c])
+    d = quest.plan([a, b, c], None, NOW, [])
+    assert d.action == "idle"
+    a.grants, a.status = 3, "CLAIMED"
+    assert quest.plan([a, b, c], None, NOW, []).lane in (b, c)
 
 
 # ---------------------------------------------------------------- Ausbaustufe 3
