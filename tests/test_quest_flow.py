@@ -54,13 +54,13 @@ def test_first_great_ball_and_selected_line_fill_their_day_in_one_session(monkey
 
     sim.run(hours=2)
 
-    ball1, ball2, ball3 = (twitch.group(f"ball-{i}") for i in (1, 2, 3))
-    prinplup = twitch.group("prinplup")
+    ball1, prinplup = twitch.group("ball-1"), twitch.group("prinplup")
     assert (ball1.watched, ball1.grants) == (20, 1)
     assert (prinplup.watched, prinplup.grants) == (20, 1)
-    # Die anderen beiden Bälle zählt Twitch noch nicht; das Modul darf deshalb weder
-    # auf sie warten noch Stillstand melden.
-    assert (ball2.watched, ball3.watched) == (0, 0)
+    # Die anderen beiden Bälle zählt Twitch noch nicht. Das Modul muss sie selbst als
+    # wartend erkennen, statt für sie zu schauen oder Stillstand zu melden.
+    waiting = sorted(l["group_id"] for l in sim.m.status()["lanes"] if l["queued"])
+    assert waiting == ["ball-2", "ball-3"]
     assert sim.messages("kein Fortschritt") == []
     sessions = sim.sessions()
     assert [s["reason"] for s in sessions] == ["Sitzung beendet"], sim.text()
@@ -83,7 +83,7 @@ def test_finished_great_ball_unlocks_a_line_and_the_module_selects_it(monkeypatc
     assert twitch.owned == ["piplup", "munchlax", "prinplup"]
     assert twitch.selections == ["lane-snorlax"], sim.text()
     assert (g("ball-2").grants, g("empoleon").grants, g("snorlax").grants) == (1, 1, 1)
-    assert g("ball-3").watched == 0
+    assert [l["group_id"] for l in sim.m.status()["lanes"] if l["queued"]] == ["ball-3"]
     assert sim.messages("kein Fortschritt") == []
 
 
@@ -386,3 +386,21 @@ def test_follow_up_gives_up_quietly_when_no_channel_carries_the_other_campaign(m
     assert sorted(ch for t, ch in twitch.progress_asked if t >= sub_at) == ["fo1", "fo2"]
     assert sim.m.sub_advice()["measure"]["state"] == "none"
     assert len(sim.messages("Sub erkannt")) == 1
+
+
+def test_follow_up_stops_after_a_handful_of_channels(monkeypatch):
+    # Neun Fallout-Kanäle, keiner führt die zweite Kampagne: das Modul fragt nicht
+    # endlos weiter, sondern höchstens sechs verschiedene.
+    sim, twitch = _sub_world(monkeypatch, "first")
+    twitch.channels["fo1"].only = ("camp-pets",)
+    for i in range(2, 10):
+        twitch.channels[f"fo{i}"] = Channel(f"fo{i}", game=FALLOUT, viewers=1000 - i,
+                                            only=("camp-pets",))
+    sim.run(minutes=20)
+    sub_at = twitch.clock.now
+
+    twitch.subscribe(FALLOUT)
+    sim.run(hours=3, coarse=True)
+
+    asked = [ch for t, ch in twitch.progress_asked if t >= sub_at]
+    assert len(asked) == 6 and len(set(asked)) == 6
