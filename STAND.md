@@ -478,7 +478,9 @@ Schleifenrunde ist `_cycle()`.
   Frontend im laufenden Container und lädt das Quest-Modul neu; die Miner-Prozesse laufen
   weiter. Nur für gepushte Stände und nur, wenn sich seit dem laufenden Stand nichts anderes
   geändert hat (sonst Abbruch mit Verweis auf `rollout.sh`). Übersetzt den Code vorher mit
-  dem Python des Containers; lädt er nicht, kommen die alten Dateien zurück.
+  dem Python des Containers; lädt er nicht, kommen die im Speicher laufenden Dateien
+  (`*.good`) zurück. Der Stand wird erst nach geglücktem Laden vermerkt; ein abgebrochener
+  Lauf wird vom nächsten nachgeholt. Das Frontend wird erst danach kopiert.
 - Mechanik: `backend/quest_reload.py` (`reload()` hält den Manager an, lädt beide Module
   neu, startet einen frischen Manager; bei Fehlern läuft der alte Code weiter),
   `POST /api/quest/reload`, `GET /api/quest/runtime`. Router und `main.py` holen den Manager
@@ -505,16 +507,22 @@ Den Planer-Teil (Freischaltung erkennen, Linie wählen, täglich rotieren) deckt
 Twitch im Inventar und im Kanal-Fortschritt mitliefert (`currentSubs`, je Kampagne ein
 Zähler für alle Stufen, `null` statt 0, fertige Stufen stehen als `CLAIMABLE`), und wertet
 aus, was sich nach einem Sub bewegt (`quest.sub_observe`, Zustand in `QUEST_SUB_MEASURE`):
-- zwei Kampagnen derselben Kategorie steigen zugleich: „mehrfach",
-- eine vergleichbare Kampagne bleibt stehen: „einfach" (oder der Kanal nimmt dort nicht teil),
-- steht die Vergleichs-Kampagne nicht im Inventar, sieht das Modul einmal über einen Kanal
-  ihrer Kategorie nach (`_sub_check`, höchstens drei Versuche).
+- zwei Kampagnen derselben Kategorie steigen zugleich: „mehrfach" – aber nur, wenn ihr alter
+  Stand höchstens 15 Minuten alt war (nach einer Beobachtungslücke: „nicht eindeutig"),
+- eine vergleichbare Kampagne bleibt stehen: „einfach" (oder der Kanal nimmt dort nicht teil) –
+  erst nach einem zweiten Blick ab fünf Minuten nach dem Sub; zieht ihr Zähler binnen zehn
+  Minuten nach, wird daraus „mehrfach",
+- steht die Vergleichs-Kampagne nicht im Inventar, sieht das Modul über einen Kanal ihrer
+  Kategorie nach (`_sub_check`: fünf Minuten Abstand, jedes Mal ein anderer Kanal, bis zu
+  sechs Antworten; eine erfolglose Kanalsuche zählt nicht),
+- eine offene Nachprüfung wird nur 24 Stunden lang aufgelöst; ein späterer Sub ist eine neue
+  Messung. Ein Zähler ohne bekannten Vorstand gilt nie als „mitgezählt".
 Verglichen wird nur mit Kampagnen, deren Kategorien die der zählenden Kampagne umfassen und
 die noch nicht fertig sind; kanalgebundene Sub-Belohnungen und Spielgegenstände ohne
 verknüpftes Spielkonto bleiben außen vor. Eine Probe mit echten Twitch-Antworten (13.12.)
 ergab ohne Sub keine Meldung und für beide gedachten Fälle den richtigen Text. Ergebnis in `GET /api/quest/subs` (`measure`) und im Sub-Ratgeber
 statt „nicht gemessen". Grenze: Zwei Subs zwischen zwei Abfragen (1 bis 5 min) lassen sich
-von einem doppelt gezählten nicht unterscheiden.
+von einem doppelt gezählten nicht unterscheiden. Im Zweifel sagt die Anzeige „nicht eindeutig".
 
 **5. Zwei Fehler aus der Simulation (`e7d1431`, per Einzel-Neuladen ausgerollt).**
 - Linien begonnener Kampagnen: `_refresh` nahm eine Kampagne nur als Vorlage aus der
@@ -535,3 +543,45 @@ von einem doppelt gezählten nicht unterscheiden.
 - Anzeige: Warten zwei Great Balls auf den laufenden, nennt die Kopfzeile „weiter in 59 min"
   (Platzhalter in `plan`), obwohl es erst mit dem nächsten Fensterende weitergeht.
 - Die anderen Manager tragen noch ein Event namens `_stop` (siehe Punkt 2, Falle).
+
+## 2026-12-13 nachmittags: Optimierung für Bälle und Entwicklungen, Befunde der Prüfung
+
+**Hochrechnung** (echter Stand in die Ablauf-Simulation gesteckt): Die Great Balls öffnen
+sich bei Twitch strikt nacheinander und laufen schon am Optimum: 15.12. 00:40 Uhr,
+17.12. 01:02 Uhr, 19.12. 01:26 Uhr. Die letzte Entwicklung hängt am dritten Ball und wird
+um den 21.12. 02:00 Uhr fertig. Welche Linie zuerst frei wird, hängt davon ab, welches
+Pokémon ein Ball liefert.
+
+Geprüft und verworfen: Die Bälle hängen an einem eigenen Track (`balls#9ff135eb-…`, ohne
+Lane). `trackSelections` liefert dafür keine Auswahl, der Web-Client bietet keine an
+(`null==n.lane → continue`), und per Sub verdiente Bälle zeigt er als „claimed" (der
+Claim-Knopf erscheint nur bei Spielgegenständen). Einen Versuch, eine Auswahl für den
+Ball-Track zu setzen, gibt es bewusst nicht: nimmt Twitch sie an, ist kein Weg zurück bekannt.
+
+**Geändert (Entscheidung des Nutzers, 13.12.):**
+- Ruhezeit 03:00–09:00 Uhr statt 02:00–08:00 Uhr. Die nächtliche Sitzung beginnt um 00:18 Uhr
+  und dauert an manchen Tagen bis kurz nach 02:00 Uhr; die alte Ruhezeit schnitt dann ein
+  Tagesziel ab (Impoleon und Lahmus je rund 6 Stunden später).
+- Reihenfolge von Hand: Great Balls (Platz 1), Entwicklungs-Linien (Platz 2). So verschiebt
+  kein Spiele-Drop mit knapper Frist die Fenster der Linien.
+- Mitzählen (`6ce1e6b`, `quest.line_to_ride_along`, `_ride_along`): Läuft eine Sitzung für
+  einen Great Ball, zählt Twitch daneben die gewählte Linie. Ist die für heute voll, wählt
+  das Modul sofort eine freie Linie. Hochrechnung: rund 60 Schauminuten weniger bis zum
+  21.12., Impoleon 17.12. 01:16 Uhr statt 08:06 Uhr, Lahmus 19.12. 01:37 Uhr statt 08:28 Uhr,
+  die letzte Entwicklung etwa 10 Minuten später. Im Echtbetrieb ungeprüft: ob eine mitten
+  in der Sitzung gewählte Linie sofort mitzählt (erste Gelegenheit: 15.12. nach 00:40 Uhr).
+
+**Unabhängige Prüfung** der Änderungen vom Mittag (zehn Befunde, alle behoben):
+- Sub-Messung konnte in Sonderfällen fälschlich „mehrfach" melden (späterer Sub schrieb eine
+  alte Messung um; unbekannter alter Zähler galt als mitgezählt; Beobachtungslücke; ein
+  einzelner Blick reichte für „einfach"). Regeln siehe Punkt 4 oben; `6ce1e6b`.
+- Nachprüfung verbrauchte ihre Versuche binnen einer Minute am selben Kanal; `6ce1e6b`.
+- `quest-hot.sh` vermerkte den Stand vor dem Laden, ein Abbruch ging beim nächsten Lauf als
+  „läuft schon" durch; `rollout.sh` prüfte die Sperrfenster nach `--wait` nicht mehr und
+  rollte bei unbekannten Argumenten aus; `quest_reload` konnte nach geglücktem Laden noch
+  als Fehlschlag enden. Behoben in `8619dbc` (Image-Build grün, kommt mit dem Auto-Update
+  am 14.12. um 06:45 Uhr in den Container; die Skripte gelten sofort).
+- `tests/test_bin_scripts.py` führt die Fernbefehle jetzt wirklich aus (Wegwerf-Verzeichnis
+  statt Container); zehn gezielte Mutationen der Skripte machen je einen Test rot.
+
+Stand: 158 Tests, gut 50 Sekunden. Laufend: Image `08a75b0`, nachgeladen `6ce1e6b`.
