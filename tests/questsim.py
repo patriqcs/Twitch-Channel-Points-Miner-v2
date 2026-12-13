@@ -116,6 +116,7 @@ class FakeTwitch:
         self.selections = []       # vom Modul gesetzte Lanes, in Reihenfolge
         self.minute_log = []       # (Zeit, Kanal) je gemeldeter Player-Minute
         self.ops = []              # (Zeit, GQL-Operation)
+        self.progress_asked = []   # (Zeit, Kanal) je Abfrage des Kanal-Fortschritts
 
     # -------------------------------------------------------------- Zugriff
     def group(self, group_id) -> Group:
@@ -205,6 +206,7 @@ class FakeTwitch:
 
     def _channel_progress(self, channel_id):
         ch = next((c for c in self.channels.values() if c.id == channel_id), None)
+        self.progress_asked.append((self.clock.now, ch.login if ch else channel_id))
         if ch is None:
             return {"channelDropCampaignsProgress": []}
         out = []

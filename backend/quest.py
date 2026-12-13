@@ -1002,7 +1002,10 @@ def sub_advice(views: list) -> list:
 # Zählt ein Sub für mehrere Kampagnen zugleich? Das Modul kauft nie Subs; es merkt
 # sich die Sub-Zähler, die Twitch im Inventar und im Kanal-Fortschritt mitliefert,
 # und wertet aus, was sich nach einem Sub des Nutzers bewegt hat.
-SUB_PENDING_HOURS = 24      # so lange wird einer offenen Nachprüfung nachgegangen
+SUB_PENDING_HOURS = 24                  # so lange wird einer offenen Nachprüfung nachgegangen
+SUB_MAX_GAP = timedelta(minutes=15)     # älter darf der Vergleichsstand für „mehrfach" nicht sein
+SUB_SETTLE = timedelta(minutes=10)      # so lange gehört ein nachziehender Zähler zum selben Sub
+SUB_CONFIRM = timedelta(minutes=5)      # „nicht gezählt" gilt erst nach einem zweiten Blick
 
 
 def sub_counts(campaigns: "list | None") -> dict:
@@ -1047,14 +1050,19 @@ def sub_campaigns(discovered: list) -> dict:
 
 
 def _sub_state(ev: dict, meta: dict) -> str:
-    """multi: zwei Kampagnen einer Kategorie zählten zugleich. single: eine
-    vergleichbare blieb stehen. open: Nachprüfung steht aus. alone: kein Vergleich."""
+    """multi: zwei Kampagnen einer Kategorie zählten zugleich (und ihr alter Stand war
+    frisch). single: eine vergleichbare blieb auch beim zweiten Blick stehen. open:
+    Nachprüfung steht aus. unclear: Zähler bewegten sich, aber die Zuordnung zu einem
+    Sub ist nicht sicher. alone: es gab keinen Vergleich."""
     cats = [set((meta.get(c["id"]) or {}).get("categories") or {}) for c in ev["counted"]]
     if any(a & b for i, a in enumerate(cats) for b in cats[i + 1:]):
-        return "multi"
-    if ev["not_counted"]:
+        gap = ev.get("gap")
+        return "multi" if gap is not None and gap <= SUB_MAX_GAP.total_seconds() else "unclear"
+    if any(c.get("confirmed") for c in ev["not_counted"]):
         return "single"
-    return "open" if ev["pending"] else "alone"
+    if ev["pending"] or ev["not_counted"]:
+        return "open"
+    return "unclear" if ev.get("unknown") else "alone"
 
 
 def _sub_note(ev: dict, meta: dict) -> str:
@@ -1063,89 +1071,145 @@ def _sub_note(ev: dict, meta: dict) -> str:
         return f"Sub erkannt: zählt für {len(ev['counted'])} Kampagnen zugleich ({names})"
     if ev["state"] == "single":
         return (f"Sub erkannt: zählt für {names}, nicht für "
-                + ", ".join(c["name"] for c in ev["not_counted"]))
+                + ", ".join(c["name"] for c in ev["not_counted"] if c.get("confirmed")))
     if ev["state"] == "open":
-        rest = ", ".join((meta.get(c) or {}).get("name") or c for c in ev["pending"])
-        return f"Sub erkannt: zählt für {names} – prüfe noch {rest}"
+        rest = [(meta.get(c) or {}).get("name") or c for c in ev["pending"]]
+        rest += [c["name"] for c in ev["not_counted"] if not c.get("confirmed")]
+        return f"Sub erkannt: zählt für {names} – prüfe noch {', '.join(rest)}"
+    if ev["state"] == "unclear":
+        return f"Sub erkannt: zählt für {names} – ob er mehrfach zählte, ist nicht eindeutig"
     return f"Sub erkannt: zählt für {names} (keine vergleichbare Kampagne)"
 
 
 def sub_observe(state: dict, counts: dict, meta: dict, now: datetime, complete: bool) -> list:
     """Beobachtete Sub-Zähler (Kampagnen-ID -> Subs) in den Messzustand einarbeiten;
-    `state` = {"seen", "events"} wird verändert. Gibt Meldungen fürs Protokoll zurück.
+    `state` = {"seen", "at", "complete_at", "events"} wird verändert. Gibt Meldungen
+    fürs Protokoll zurück.
 
     complete=True: `counts` stammt aus dem Inventar. Das führt jede begonnene
-    Kampagne; was dort neu auftaucht, stand vorher bei 0. In einer Kanal-Antwort
-    (False) kann ein unbekannter Zähler von früher stammen -> nur merken. Die erste
-    Inventar-Antwort setzt nur den Ausgangsstand.
+    Kampagne; was dort neu auftaucht, stand bei der letzten Inventar-Antwort noch
+    bei 0. In einer Kanal-Antwort (False) kann ein unbekannter Zähler von früher
+    stammen -> nur merken. Die erste Inventar-Antwort setzt nur den Ausgangsstand.
 
-    Verglichen wird nur mit Kampagnen, die den Sub in jeder Kategorie der zählenden
-    Kampagne hätten annehmen müssen (deren Kategorien sind eine Obermenge) und die
-    noch nicht fertig sind. `meta` = sub_campaigns()."""
+    Lieber kein Urteil als ein falsches:
+    - „mehrfach" nur, wenn der alte Stand aller gestiegenen Zähler frisch war
+      (SUB_MAX_GAP); nach einer Beobachtungslücke können es zwei Subs gewesen sein.
+    - „nicht gezählt" erst, wenn die Vergleichs-Kampagne nach SUB_CONFIRM noch
+      unverändert ist (Twitch könnte den zweiten Zähler nachziehen).
+    - Ein Zähler, der nachzieht, gehört nur innerhalb von SUB_SETTLE zum selben Sub.
+    - Verglichen wird nur mit Kampagnen, die den Sub in jeder Kategorie der
+      zählenden Kampagne hätten annehmen müssen (Obermenge der Kategorien) und noch
+      nicht fertig sind. `meta` = sub_campaigns()."""
+    stamp = now.isoformat()
     if "seen" not in state:
         if complete:
-            state["seen"] = dict(counts)
+            state.update(seen=dict(counts), at={c: stamp for c in counts}, complete_at=stamp)
             state.setdefault("events", [])
         return []
     seen, events = state["seen"], state.setdefault("events", [])
+    at = state.setdefault("at", {})
+    last_complete = from_iso(state.get("complete_at"))
+
+    # Gestiegene Zähler: (alt, neu, wann der alte Stand zuletzt bekannt war)
     risen = {}
     for cid, n in counts.items():
-        old = seen.get(cid, 0 if complete else None)
-        if old is not None and n > old:
-            risen[cid] = (old, n)
+        known_at = from_iso(at.get(cid))
+        if complete:
+            old = seen.get(cid, 0)
+            since = max((t for t in (last_complete, known_at) if t is not None), default=None)
+        elif cid in seen:
+            old, since = seen[cid], known_at
+        else:
+            continue
+        if n > old:
+            risen[cid] = (old, n, since)
 
     def entry(cid, **more):
         return {"id": cid, "name": (meta.get(cid) or {}).get("name") or cid, **more}
 
     changed = []
-    # Offene Nachprüfungen früherer Messungen: die Kampagne stand nicht im Inventar,
-    # also bei 0 -> alles darüber hat der Sub gebracht.
     for ev in events:
+        ev_at = from_iso(ev.get("at"))
+        if ev_at is None or now - ev_at > timedelta(hours=SUB_PENDING_HOURS):
+            continue
+        age, before = now - ev_at, (len(ev["counted"]), len(ev["pending"]),
+                                    sum(1 for c in ev["not_counted"] if c.get("confirmed")))
         for cid in [c for c in ev["pending"] if c in counts]:
             ev["pending"].remove(cid)
-            old = seen.get(cid, 0)
-            if counts[cid] > old:
-                risen.pop(cid, None)
-                ev["counted"].append(entry(cid, **{"from": old, "to": counts[cid]}))
+            n, need = counts[cid], (meta.get(cid) or {}).get("need") or 0
+            fresh = (cid in risen and risen[cid][2] is not None
+                     and ev_at - risen[cid][2] <= SUB_MAX_GAP)
+            if fresh and age <= SUB_SETTLE:
+                old, n, _ = risen.pop(cid)
+                ev["counted"].append(entry(cid, **{"from": old, "to": n}))
+            elif (cid in seen and n == seen[cid]) or (cid not in seen and n == 0):
+                ev["not_counted"].append(entry(cid, confirmed=age >= SUB_CONFIRM))
+            elif cid not in seen and need and n >= need:
+                pass        # war schon vor der Messung fertig: kein Vergleich
             else:
-                ev["not_counted"].append(entry(cid))
-            if ev not in changed:
-                changed.append(ev)
+                ev.setdefault("unknown", []).append(entry(cid))
+        for c in list(ev["not_counted"]):
+            if c.get("confirmed") or c["id"] not in counts:
+                continue
+            if c["id"] in risen and age <= SUB_SETTLE:
+                old, n, _ = risen.pop(c["id"])
+                ev["not_counted"].remove(c)
+                ev["counted"].append(entry(c["id"], **{"from": old, "to": n}))
+            elif age >= SUB_CONFIRM:
+                c["confirmed"] = True
+        if before != (len(ev["counted"]), len(ev["pending"]),
+                      sum(1 for c in ev["not_counted"] if c.get("confirmed"))):
+            changed.append(ev)
+
     if risen:
-        ev = {"at": now.isoformat(), "not_counted": [], "pending": [],
+        gaps = [None if since is None else (now - since).total_seconds()
+                for _, _, since in risen.values()]
+        ev = {"at": stamp, "gap": None if None in gaps else int(max(gaps)),
+              "not_counted": [], "pending": [], "unknown": [],
               "counted": [entry(cid, **{"from": old, "to": n})
-                          for cid, (old, n) in sorted(risen.items())]}
+                          for cid, (old, n, _) in sorted(risen.items())]}
         for rid, info in sorted(meta.items()):
-            if rid in risen or counts.get(rid, seen.get(rid, 0)) >= info["need"]:
+            known = counts.get(rid, seen.get(rid))
+            if rid in risen or (known is not None and known >= info["need"]):
                 continue
             rival = set(info["categories"])
             if not any(set((meta.get(cid) or {}).get("categories") or {"?"}) <= rival
                        for cid in risen):
                 continue
-            if rid in counts:
-                ev["not_counted"].append(entry(rid))
-            else:
+            if rid not in counts:
                 ev["pending"].append(rid)
+            elif complete or rid in seen or counts[rid] == 0:
+                ev["not_counted"].append(entry(rid, confirmed=False))
+            else:
+                ev["unknown"].append(entry(rid))
         events.append(ev)
         changed.append(ev)
+
     notes = []
     for ev in changed:
         before, ev["state"] = ev.get("state"), _sub_state(ev, meta)
         if ev["state"] != before:
             notes.append(_sub_note(ev, meta))
-    seen.update(counts)
+    for cid, n in counts.items():
+        if complete or n >= seen.get(cid, n):   # eine Kanal-Antwort senkt keinen bekannten Zähler
+            seen[cid] = n
+        at[cid] = stamp
+    if complete:
+        state["complete_at"] = stamp
     del events[:-10]
     return notes
 
 
-def sub_pending(state: dict, now: datetime) -> list:
-    """Kampagnen, deren Zähler nach einem Sub noch nachgesehen werden muss."""
+def sub_pending(state: "dict | None", now: datetime) -> list:
+    """Kampagnen, deren Zähler nach einem Sub noch (einmal) nachgesehen werden muss:
+    noch nie gesehen oder erst einmal unverändert gesehen."""
     out = []
     for ev in (state or {}).get("events") or []:
         at = from_iso(ev.get("at"))
         if at is None or now - at > timedelta(hours=SUB_PENDING_HOURS):
             continue
-        out += [c for c in ev["pending"] if c not in out]
+        ids = list(ev["pending"]) + [c["id"] for c in ev["not_counted"] if not c.get("confirmed")]
+        out += [c for c in ids if c not in out]
     return out
 
 
@@ -1158,6 +1222,10 @@ def sub_measure_view(state: "dict | None", now: "datetime | None" = None) -> dic
                 "gemessen. Das Modul misst beim nächsten Sub selbst mit.")
         if now is not None and sub_pending(state, now):
             text = "Ein Sub wurde erkannt; die Nachprüfung der anderen Kampagnen läuft noch."
+        elif events and events[-1].get("state") == "unclear":
+            text = ("Ein Sub wurde erkannt, das Ergebnis war aber nicht eindeutig (zwischen zwei "
+                    "Abfragen lag zu viel Zeit, oder ein Zähler war vorher unbekannt). "
+                    "Das Modul misst beim nächsten Sub weiter.")
         return {"state": "none", "verified": False, "at": None, "text": text,
                 "multi": 0, "single": 0, "events": []}
     last = decided[-1]
@@ -1166,7 +1234,7 @@ def sub_measure_view(state: "dict | None", now: "datetime | None" = None) -> dic
         text = f"Ein Sub zählte für {len(last['counted'])} Kampagnen zugleich ({names})."
     else:
         text = (f"Der Sub zählte für {names}, aber nicht für "
-                + ", ".join(c["name"] for c in last["not_counted"])
+                + ", ".join(c["name"] for c in last["not_counted"] if c.get("confirmed"))
                 + ". Möglich ist auch, dass der Kanal dort nicht teilnimmt.")
     multi = sum(1 for e in decided if e["state"] == "multi")
     return {"state": last["state"], "verified": True, "at": last["at"], "text": text,
@@ -1375,6 +1443,31 @@ def track_lines(lanes: list, priority: list, selected: "dict | None" = None) -> 
     out.sort(key=lambda e: (e["rank"], e["locked"], -e["grants"], -e["minutes"],
                             e["days_left"], e["names"][0]))
     return out
+
+
+def line_to_ride_along(lanes: list, selected: dict, game_id, now: datetime, priority: list,
+                       blocked: "dict | None" = None):
+    """Läuft eine Sitzung für eine Belohnung ohne Lane-Auswahl (Great Ball), zählt die
+    gewählte Linie im selben Kanal nebenbei mit. Ist sie für heute voll, gibt diese
+    Funktion die Linie zurück, die stattdessen gewählt werden sollte: frei, geprüft,
+    in dieser Kategorie zählend. None, solange die gewählte Linie selbst noch Minuten
+    braucht oder keine frei ist. `selected` = Track -> gewählte Lane."""
+    blocked = blocked or {}
+    free = []
+    for l in lanes:
+        r = ready_at(l, now)
+        until = blocked.get(l.key)
+        if (l.trackless or l.locked or not l.checked or not l.enabled or r is None or r > now
+                or str(game_id) not in l.categories or (until is not None and until > now)):
+            continue
+        free.append(l)
+    counting = {l.track for l in free if selected.get(l.track) == l.lane}
+    free = [l for l in free if l.track not in counting]
+    if not free:
+        return None
+    left = line_days_left(lanes)
+    return sorted(free, key=lambda l: (_priority_rank(l, priority), -l.grants, -l.minutes,
+                                       left.get(l.lane, 0), l.name))[0]
 
 
 def plan(lanes: list, selected_lane, now: datetime, priority: list,

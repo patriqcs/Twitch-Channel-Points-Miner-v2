@@ -239,19 +239,46 @@ def test_sub_that_counts_for_two_campaigns_is_measured(monkeypatch):
     assert len(sim.messages("Sub erkannt: zählt für 2 Kampagnen zugleich")) == 1
 
 
-def test_sub_that_counts_for_one_campaign_is_measured_after_checking_the_other(monkeypatch):
+def test_sub_that_counts_for_one_campaign_is_measured_after_two_looks_at_the_other(monkeypatch):
     sim, twitch = _sub_world(monkeypatch, "first")
     sim.run(minutes=20)
+    sub_at = twitch.clock.now
 
     twitch.subscribe(FALLOUT)
-    sim.run(minutes=20)
+    sim.run(minutes=3)
+    # Der erste Blick kurz nach dem Sub reicht nicht: Twitch könnte den zweiten
+    # Zähler noch nachziehen.
+    assert len([t for t, _ in twitch.progress_asked if t >= sub_at]) == 1
+    assert sim.m.sub_advice()["measure"]["state"] == "none"
+    sim.run(minutes=17)
 
     measure = sim.m.sub_advice()["measure"]
     assert measure["state"] == "single", sim.text()
     assert [c["name"] for c in measure["events"][-1]["not_counted"]] == ["Fallout 76 Dog Badge"]
-    # Die Nachprüfung kostet genau eine Kanal-Abfrage.
-    checks = [t for t, op in twitch.ops if op == "DropChannelCampaignsProgress" and t >= T0 + timedelta(minutes=20)]
-    assert len(checks) == 1
+    looks = [t for t, _ in twitch.progress_asked if t >= sub_at]
+    assert len(looks) == 2 and (looks[1] - looks[0]).total_seconds() >= 300
+
+
+def test_follow_up_moves_on_to_another_channel_when_the_first_does_not_carry_the_campaign(
+        monkeypatch):
+    # Der größte Fallout-Kanal führt nur eine der beiden Kampagnen. Ein Kanal, der
+    # auch die andere führt, geht erst zehn Minuten nach dem Sub live.
+    sim, twitch = _sub_world(monkeypatch, "first")
+    twitch.channels["fo1"].only = ("camp-pets",)
+    twitch.channels["fo1"].viewers = 5000
+    twitch.channels["fo2"] = Channel("fo2", game=FALLOUT, viewers=100, live=False)
+    sim.run(minutes=20)
+    sub_at = twitch.clock.now
+
+    twitch.subscribe(FALLOUT)
+    sim.run(minutes=10)
+    twitch.channels["fo2"].live = True
+    sim.run(minutes=80, coarse=True)
+
+    assert sim.m.sub_advice()["measure"]["state"] == "single", sim.text()
+    # fo1 wird einmal gefragt, nicht dreimal; der Blick auf fo2 liegt schon weit genug
+    # hinter dem Sub und zählt deshalb allein.
+    assert [ch for t, ch in twitch.progress_asked if t >= sub_at] == ["fo1", "fo2"]
 
 
 def test_sub_measurement_is_still_shown_after_a_restart(monkeypatch):
@@ -307,3 +334,55 @@ def test_empty_channel_answer_does_not_mark_the_reward_unavailable(monkeypatch):
 
     assert twitch.group("xeno").claimed, sim.text()
     assert twitch.minutes_on("g_plain") == 0
+
+
+def test_free_line_is_selected_to_count_alongside_a_great_ball_session(monkeypatch):
+    # Der Ball ist zuerst dran. Die gewählte Linie (Pliprin) ist für heute voll,
+    # Entoron ist frei und braucht Minuten: während der Ball-Sitzung soll das Modul
+    # Entorons Linie wählen, damit sie im selben Kanal nebenbei mitzählt.
+    day_start = T0 - timedelta(minutes=20)
+    lines = _lines(watched=20, grants=1, window=(day_start, day_start + timedelta(days=1)))
+    twitch = FakeTwitch(Clock(T0), [_balls(), lines], [Channel("jc1")],
+                        owned=["piplup", "psyduck"], selection={TRACK: "lane-prinplup"})
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(minutes=32)
+
+    ball1, golduck = twitch.group("ball-1"), twitch.group("golduck")
+    assert (ball1.watched, ball1.grants) == (20, 1)
+    assert (golduck.watched, golduck.grants) == (20, 1), sim.text()
+    assert twitch.selections == ["lane-golduck"]
+    # Beide Tagesziele in einer Sitzung von gut 20 Minuten statt nacheinander in 40.
+    assert len(twitch.minute_log) <= 31
+
+
+def test_selected_line_that_still_counts_is_not_switched_away_during_a_ball_session(monkeypatch):
+    # Pliprin (gewählt) braucht heute selbst noch Minuten: dann bleibt die Auswahl, auch
+    # wenn eine zweite Linie frei ist. Erst wenn Pliprins Tag voll ist, kommt die nächste.
+    twitch = FakeTwitch(Clock(T0), [_balls(), _lines()], [Channel("jc1")],
+                        owned=["piplup", "psyduck"], selection={TRACK: "lane-prinplup"})
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(minutes=15)
+    assert twitch.selections == []
+    assert twitch.group("prinplup").watched >= 12 and twitch.group("golduck").watched == 0
+
+    sim.run(minutes=50)
+    assert twitch.selections == ["lane-golduck"]
+    assert (twitch.group("prinplup").grants, twitch.group("golduck").grants) == (1, 1)
+
+
+def test_follow_up_gives_up_quietly_when_no_channel_carries_the_other_campaign(monkeypatch):
+    sim, twitch = _sub_world(monkeypatch, "first")
+    twitch.channels["fo1"].only = ("camp-pets",)
+    twitch.channels["fo2"] = Channel("fo2", game=FALLOUT, viewers=100, only=("camp-pets",))
+    sim.run(minutes=20)
+    sub_at = twitch.clock.now
+
+    twitch.subscribe(FALLOUT)
+    sim.run(hours=30, coarse=True)
+
+    # Jeder Kanal wird einmal gefragt, danach ist Ruhe; ein Urteil gibt es nicht.
+    assert sorted(ch for t, ch in twitch.progress_asked if t >= sub_at) == ["fo1", "fo2"]
+    assert sim.m.sub_advice()["measure"]["state"] == "none"
+    assert len(sim.messages("Sub erkannt")) == 1

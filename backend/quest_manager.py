@@ -46,6 +46,9 @@ DISCOVERY_RETRY = 1800.0     # s bis zum nächsten Versuch nach einem Fehler
 PROBE_INTERVAL = 6 * 3600.0  # s, bis der echte Stand einer Kategorie-Gruppe neu geprüft wird
 PROBE_RETRY = 1800.0         # s nach einem Fehlversuch (kein Live-Kanal, GQL-Fehler)
 PROBE_GAP = 20.0             # s Abstand zwischen zwei Routine-Prüfungen
+SUB_CHECK_GAP = 300.0        # s zwischen zwei Blicken auf dieselbe Kampagne nach einem Sub
+SUB_CHECK_TRIES = 6          # Kanal-Antworten je Kampagne und Messung
+SUB_CHECK_MISSES = 12        # so oft darf die Suche nach einem Kanal leer ausgehen
 JUST_CHATTING = "509658"
 
 
@@ -421,7 +424,22 @@ class QuestManager(threading.Thread):
                 return      # kurze Pause zwischen zwei Sitzungen
             self._start_watch(token, proxies, fp, lane, cfg)
         if self.watch:
+            if lane.trackless and cfg.get("bundle"):
+                self._ride_along(token, proxies, fp, now, cfg)
             self._player_tick(token, proxies, fp, ua_web)
+
+    def _ride_along(self, token, proxies, fp, now, cfg):
+        """Die Sitzung läuft für eine Belohnung ohne Lane-Auswahl (Great Ball). Twitch
+        zählt daneben die gerade gewählte Linie mit. Ist die für heute voll, eine freie
+        Linie wählen: so füllt sie ihren Tag im selben Kanal, statt danach eigene
+        20 Minuten zu brauchen."""
+        w = self.watch
+        if not w or w.get("kind") == "rescue" or w.get("free"):
+            return
+        line = quest.line_to_ride_along(self.lanes, self.selected, w.get("game_id"), now,
+                                        cfg["priority"], self.blocked)
+        if line is not None and self._counts_here(line):
+            self._select_lane(token, proxies, fp, line)
 
     # ------------------------------------------------------------ Sitzung weiterführen
     def _keep_free(self, cfg, now) -> bool:
@@ -1406,27 +1424,43 @@ class QuestManager(threading.Thread):
             logger.exception("quest sub measure failed")
 
     def _sub_check(self, token, proxies, fp):
-        """Nach einem erkannten Sub: Kampagnen, die hätten mitzählen können und nicht
-        im Inventar stehen, über einen Kanal ihrer Kategorie nachsehen. Höchstens eine
-        Abfrage je PROBE_GAP und drei Versuche je Kampagne."""
+        """Nach einem erkannten Sub: Kampagnen, die hätten mitzählen können, über einen
+        Kanal ihrer Kategorie nachsehen (und nach fünf Minuten ein zweites Mal, siehe
+        quest.sub_observe). Führt ein Kanal die Kampagne nicht, kommt beim nächsten
+        Versuch ein anderer dran; findet sich keiner, zählt das nicht als Versuch."""
         pending = quest.sub_pending(self._sub_state(), _now())
         mono = time.monotonic()
         if not pending or mono - self._last_probe < PROBE_GAP:
             return
         meta = quest.sub_campaigns(self.discovered)
         for cid in pending:
-            if cid not in meta or self._sub_checks.get(cid, 0) >= 3:
+            st = self._sub_checks.setdefault(
+                cid, {"tries": 0, "misses": 0, "next": 0.0, "asked": set(), "good": None})
+            if (cid not in meta or mono < st["next"] or st["tries"] >= SUB_CHECK_TRIES
+                    or st["misses"] >= SUB_CHECK_MISSES):
                 continue
-            self._sub_checks[cid] = self._sub_checks.get(cid, 0) + 1
             self._last_probe = mono
-            node = self._directory_node(token, proxies, fp, set(meta[cid]["categories"]), limit=2)
-            if node and node.get("id"):
-                try:
-                    cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
-                                   quest.GQL_CHANNEL_PROGRESS, {"channelID": node["id"]})
-                    self._sub_observe(cp.get("channelDropCampaignsProgress"), complete=False)
-                except Exception as e:  # noqa: BLE001
-                    logger.debug("sub check %s failed: %s", cid, e)
+            node = st["good"] or self._directory_node(
+                token, proxies, fp, set(meta[cid]["categories"]), exclude=st["asked"], limit=2)
+            if not node or not node.get("id"):
+                st["misses"] += 1
+                st["next"] = mono + PROBE_RETRY
+                return
+            st["tries"] += 1
+            st["next"] = mono + SUB_CHECK_GAP
+            st["good"] = None
+            try:
+                cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
+                               quest.GQL_CHANNEL_PROGRESS, {"channelID": node["id"]})
+                answer = cp.get("channelDropCampaignsProgress")
+            except Exception as e:  # noqa: BLE001
+                logger.debug("sub check %s failed: %s", cid, e)
+                return
+            if cid in quest.sub_counts(answer):
+                st["good"] = node               # führt die Kampagne: für den zweiten Blick
+            else:
+                st["asked"].add(node["login"])  # führt sie nicht: nächstes Mal ein anderer
+            self._sub_observe(answer, complete=False)
             return
 
     def _lanes_view(self, now) -> list:

@@ -925,3 +925,45 @@ def test_parse_campaigns_seeds_unlisted_lines_of_a_started_campaign():
     by = {l.name: l for l in lanes}
     assert by["Prinplup"].seed is False and by["Prinplup"].grants == 1
     assert by["Golduck"].seed is True and by["Golduck"].lane == "l-duck"
+
+
+# ---------------------------------------------------------------- Linie nebenbei mitzählen
+def _ride_lanes(now=NOW):
+    """Pliprin (gewählt) ist für heute voll, Entoron und Relaxo sind frei."""
+    lanes = _lanes(_group("Prinplup", "lane-p", minutes=20, grants=1, window=_window(now - timedelta(hours=1))),
+                   _group("Golduck", "lane-g"), _group("Snorlax", "lane-s", minutes=5, grants=1,
+                                                       window=_window(now - timedelta(minutes=30))))
+    return lanes, {"pokemon#track-1": "lane-p"}
+
+
+def test_ride_along_picks_the_most_advanced_free_line_when_the_selected_one_is_full():
+    lanes, selected = _ride_lanes()
+
+    line = quest.line_to_ride_along(lanes, selected, "509658", NOW, [])
+
+    assert line.name == "Snorlax"          # schon begonnen (Tag 2, 5 min) vor der neuen Linie
+
+
+def test_ride_along_keeps_the_selection_while_the_selected_line_still_counts():
+    lanes, _ = _ride_lanes()
+
+    assert quest.line_to_ride_along(lanes, {"pokemon#track-1": "lane-s"}, "509658", NOW, []) is None
+
+
+def test_ride_along_ignores_lines_that_cannot_count_in_this_channel_right_now():
+    lanes, selected = _ride_lanes()
+    golduck, snorlax = lanes[1], lanes[2]
+    snorlax.locked = True                              # Vorstufe fehlt
+    assert quest.line_to_ride_along(lanes, selected, "999", NOW, []) is None          # andere Kategorie
+    golduck.checked = False                            # echter Stand noch unbekannt
+    assert quest.line_to_ride_along(lanes, selected, "509658", NOW, []) is None
+    golduck.checked = True
+    blocked = {"lane-g": NOW + timedelta(minutes=30)}  # Wechsel wurde gerade abgelehnt
+    assert quest.line_to_ride_along(lanes, selected, "509658", NOW, [], blocked) is None
+    assert quest.line_to_ride_along(lanes, selected, "509658", NOW, []).name == "Golduck"
+
+
+def test_ride_along_respects_the_manual_line_order():
+    lanes, selected = _ride_lanes()
+
+    assert quest.line_to_ride_along(lanes, selected, "509658", NOW, ["entoron"]).name == "Golduck"
