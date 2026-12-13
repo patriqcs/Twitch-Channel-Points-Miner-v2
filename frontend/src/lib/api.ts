@@ -496,7 +496,9 @@ export interface QuestStatus {
   alerts?: { level: "error" | "warn"; text: string }[];
   // Laufender Code: Commit des Images und, falls das Quest-Modul seither ohne
   // Neustart nachgeladen wurde, dessen Commit.
-  runtime?: { image_rev: string; hot_rev: string; loaded_at: string | null; reloads: number; last_error: string };
+  // loaded_rev = was im Speicher läuft; hot_rev = was auf der Platte liegt (weicht nur ab,
+  // wenn ein Nachladen mittendrin abgebrochen ist).
+  runtime?: { image_rev: string; hot_rev: string; loaded_rev?: string; loaded_at: string | null; reloads: number; last_error: string };
   lines?: QuestLine[];
   resting?: boolean;
   last_error: string;

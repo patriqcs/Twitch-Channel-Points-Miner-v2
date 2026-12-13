@@ -1155,14 +1155,21 @@ export default function Quests() {
             </div>
           </Card>
 
-          {status?.runtime && (status.runtime.image_rev || status.runtime.hot_rev) && (
-            <p className="text-xs text-zinc-600">
-              Code-Stand: Image {status.runtime.image_rev ? status.runtime.image_rev.slice(0, 7) : "unbekannt"}
-              {status.runtime.hot_rev && status.runtime.hot_rev !== status.runtime.image_rev
-                ? ` · Quest-Modul ohne Neustart nachgeladen: ${status.runtime.hot_rev.slice(0, 7)}${status.runtime.loaded_at ? ` (${fmtTime(status.runtime.loaded_at)})` : ""}`
-                : ""}
-            </p>
-          )}
+          {status?.runtime && (status.runtime.image_rev || status.runtime.hot_rev) && (() => {
+            const rt = status.runtime;
+            const loaded = rt.loaded_rev ?? rt.hot_rev;
+            return (
+              <p className="text-xs text-zinc-600">
+                Code-Stand: Image {rt.image_rev ? rt.image_rev.slice(0, 7) : "unbekannt"}
+                {loaded && loaded !== rt.image_rev
+                  ? ` · Quest-Modul ohne Neustart nachgeladen: ${loaded.slice(0, 7)}${rt.loaded_at ? ` (${fmtTime(rt.loaded_at)})` : ""}`
+                  : ""}
+                {rt.loaded_rev !== undefined && rt.hot_rev !== rt.loaded_rev
+                  ? " · Achtung: auf der Platte liegt ein anderer Stand als geladen (Nachladen abgebrochen?)"
+                  : ""}
+              </p>
+            );
+          })()}
         </>
       )}
     </div>

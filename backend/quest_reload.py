@@ -24,7 +24,23 @@ from backend import config, quest, quest_manager
 logger = logging.getLogger("backend.quest")
 
 _lock = threading.Lock()
-_state = {"loaded_at": None, "reloads": 0, "last_error": ""}
+
+
+def _hot_rev_file() -> Path:
+    return Path(os.environ.get("QUEST_HOT_REV_FILE", "/app/HOT_REV"))
+
+
+def _hot_rev() -> str:
+    try:
+        return _hot_rev_file().read_text().strip()
+    except OSError:
+        return ""
+
+
+# loaded_rev: der Stand, der wirklich im Speicher läuft. Beim Prozessstart ist das,
+# was auf der Platte liegt; danach ändert ihn nur ein geglücktes Neuladen. hot_rev
+# (die Datei) kann davon abweichen, wenn ein Tausch mittendrin abgebrochen ist.
+_state = {"loaded_at": None, "reloads": 0, "last_error": "", "loaded_rev": _hot_rev()}
 
 
 def manager():
@@ -33,17 +49,23 @@ def manager():
 
 def runtime() -> dict:
     """Welcher Code-Stand läuft: der des Images und, falls seither Dateien
-    nachgeschoben wurden, der zuletzt neu geladene (Commit-IDs)."""
+    nachgeschoben wurden, der zuletzt geladene (Commit-IDs)."""
+    return {"image_rev": os.environ.get("IMAGE_REV", ""), "hot_rev": _hot_rev(), **_state}
+
+
+def _start(new, old):
     try:
-        hot = Path(os.environ.get("QUEST_HOT_REV_FILE", "/app/HOT_REV")).read_text().strip()
-    except OSError:
-        hot = ""
-    return {"image_rev": os.environ.get("IMAGE_REV", ""), "hot_rev": hot, **_state}
+        new.log.extend(old.log)          # der Verlauf im Tab bleibt stehen
+    except Exception:  # noqa: BLE001 — nur Komfort, darf das Neuladen nicht kippen
+        logger.exception("quest log not carried over")
+    if config.QUEST_MANAGER_ENABLED:
+        new.start()
 
 
-def reload(timeout: float = 90.0) -> dict:
+def reload(timeout: float = 90.0, rev: str = "") -> dict:
     """Manager anhalten, beide Module frisch von der Platte laden, neuen Manager
-    starten. Lädt der neue Code nicht, läuft danach wieder der alte."""
+    starten. Lädt oder startet der neue Code nicht, läuft danach wieder der alte.
+    `rev` (Commit der neuen Dateien) wird erst nach dem Erfolg festgehalten."""
     with _lock:
         old = quest_manager.quest_manager
         old.stop()
@@ -56,10 +78,10 @@ def reload(timeout: float = 90.0) -> dict:
                 _state["last_error"] = msg
                 return {"ok": False, "retry": True, "error": msg}
         saved = [(m, dict(vars(m))) for m in (quest, quest_manager)]
-        error = ""
         try:
             for m in (quest, quest_manager):
                 importlib.reload(m)
+            _start(quest_manager.quest_manager, old)
         except Exception as e:  # noqa: BLE001
             error = f"{type(e).__name__}: {e}"
             logger.exception("quest reload failed, restoring the previous code")
@@ -71,15 +93,24 @@ def reload(timeout: float = 90.0) -> dict:
                 for name in [n for n in ns if n not in names]:
                     del ns[name]
             quest_manager.quest_manager = quest_manager.QuestManager()
-        new = quest_manager.quest_manager
-        new.log.extend(old.log)          # der Verlauf im Tab bleibt stehen
-        if config.QUEST_MANAGER_ENABLED:
-            new.start()
-        if error:
+            try:
+                _start(quest_manager.quest_manager, old)
+            except Exception:  # noqa: BLE001
+                logger.exception("previous quest code could not be restarted either")
             _state["last_error"] = error
             return {"ok": False, "retry": False, "error": error}
+        # Ab hier läuft der neue Manager: nichts mehr darf als Fehlschlag enden.
+        if rev:
+            try:
+                _hot_rev_file().write_text(rev + "\n")
+            except OSError:
+                logger.warning("hot revision file not written")
         _state.update(loaded_at=datetime.now(timezone.utc).isoformat(),
-                      reloads=_state["reloads"] + 1, last_error="")
-        info = runtime()
-        new._log("Quest-Modul neu geladen" + (f" (Stand {info['hot_rev'][:7]})" if info["hot_rev"] else ""))
-        return {"ok": True, "retry": False, "error": None, **info}
+                      reloads=_state["reloads"] + 1, last_error="",
+                      loaded_rev=rev or _hot_rev())
+        try:
+            shown = f" (Stand {_state['loaded_rev'][:7]})" if _state["loaded_rev"] else ""
+            quest_manager.quest_manager._log("Quest-Modul neu geladen" + shown)
+        except Exception:  # noqa: BLE001
+            logger.exception("quest reload not logged")
+        return {"ok": True, "retry": False, "error": None, **runtime()}

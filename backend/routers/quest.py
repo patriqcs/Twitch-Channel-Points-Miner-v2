@@ -5,6 +5,8 @@ Die Arbeit macht der Hintergrund-Thread backend/quest_manager.py; hier nur die
 Oberfläche dazu. Der Manager wird bei jedem Aufruf über das Modul geholt
 (`qm.quest_manager`), weil er nach einem Neuladen ein anderes Objekt ist.
 """
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session
@@ -178,11 +180,15 @@ def get_runtime():
 
 
 @router.post("/reload")
-def reload_module():
+def reload_module(rev: str = ""):
     """Quest-Modul neu laden, ohne die Miner anzufassen (siehe bin/quest-hot.sh).
-    409 = der alte Manager hält noch nicht an (gleich noch einmal), 500 = der neue
-    Code lädt nicht (der alte läuft weiter)."""
-    res = quest_reload.reload()
+    `rev` = Commit der nachgeschobenen Dateien; er wird erst nach dem Erfolg
+    festgehalten. 409 = der alte Manager hält noch nicht an (gleich noch einmal),
+    500 = der neue Code lädt nicht (der alte läuft weiter)."""
+    rev = rev.strip().lower()
+    if rev and not re.fullmatch(r"[0-9a-f]{7,40}", rev):
+        raise HTTPException(status_code=400, detail="rev ist keine Commit-ID")
+    res = quest_reload.reload(rev=rev)
     if not res.get("ok"):
         raise HTTPException(status_code=409 if res.get("retry") else 500,
                             detail=res.get("error") or "Fehler")

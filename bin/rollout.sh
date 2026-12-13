@@ -15,10 +15,15 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 MODE=${1:-}
+case "$MODE" in
+  ""|--wait|--force|--check) [ $# -le 1 ] || die "Nur ein Argument: --wait, --force oder --check." ;;
+  -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) die "Unbekanntes Argument '$MODE'. Erlaubt: --wait, --force, --check (oder keins)." ;;
+esac
 IMAGE=ghcr.io/patriqcs/twitch-channel-points-miner-v2:latest
 UPDATE=/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container
-TEMPLATE=/boot/config/plugins/dockerMan/templates-user/my-$CT.xml
-AUTO_UPDATE_CRON=/boot/config/plugins/ca.update.applications/docker_update.cron
+TEMPLATE=${MINER_TEMPLATE:-/boot/config/plugins/dockerMan/templates-user/my-$CT.xml}
+AUTO_UPDATE_CRON=${MINER_AUTO_UPDATE_CRON:-/boot/config/plugins/ca.update.applications/docker_update.cron}
 # Dieselben Pfade wie im Workflow: nur Änderungen dort lösen einen Build aus.
 BUILD_PATHS=(Dockerfile.web docker-entrypoint-web.sh .dockerignore backend frontend
              TwitchChannelPointsMiner miner_runner.py run.py requirements.txt
@@ -107,21 +112,24 @@ fi
 
 # Unraid erstellt Container mit neuem Image täglich selbst neu (CA-Auto-Update, die
 # Uhrzeit steht in docker_update.cron) und stoppt montags 04:00-05:00 Uhr alle für
-# das Appdata-Backup: nicht dazwischenfunken.
-NOW_MIN=$((10#$(TZ=Europe/Berlin date +%H) * 60 + 10#$(TZ=Europe/Berlin date +%M)))
-DOW=$(TZ=Europe/Berlin date +%u)
-read -r CRON_M CRON_H _ < <(on_host "grep -v '^#' $AUTO_UPDATE_CRON 2>/dev/null | head -1") || true
-if [ "$MODE" != "--force" ]; then
-  if [[ "${CRON_M:-}" =~ ^[0-9]+$ && "${CRON_H:-}" =~ ^[0-9]+$ ]]; then
-    DIFF=$((NOW_MIN - (10#$CRON_H * 60 + 10#$CRON_M)))
-    if [ "$DIFF" -ge -10 ] && [ "$DIFF" -le 15 ]; then
-      die "Unraids Auto-Update läuft um $CRON_H:$CRON_M Uhr: etwas später noch einmal."
+# das Appdata-Backup: nicht dazwischenfunken. Gilt auch nach dem Warten mit --wait.
+refuse_in_window() {
+  [ "$MODE" != "--force" ] || return 0
+  local now_min dow cron_m cron_h diff
+  now_min=$((10#$(TZ=Europe/Berlin date +%H) * 60 + 10#$(TZ=Europe/Berlin date +%M)))
+  dow=$(TZ=Europe/Berlin date +%u)
+  read -r cron_m cron_h _ < <(on_host "grep -v '^#' $AUTO_UPDATE_CRON 2>/dev/null | head -1") || true
+  if [[ "${cron_m:-}" =~ ^[0-9]+$ && "${cron_h:-}" =~ ^[0-9]+$ ]]; then
+    diff=$((now_min - (10#$cron_h * 60 + 10#$cron_m)))
+    if [ "$diff" -ge -10 ] && [ "$diff" -le 15 ]; then
+      die "Unraids Auto-Update läuft um $cron_h:$cron_m Uhr: etwas später noch einmal."
     fi
   fi
-  if [ "$DOW" = 1 ] && [ "$NOW_MIN" -ge 235 ] && [ "$NOW_MIN" -le 305 ]; then
+  if [ "$dow" = 1 ] && [ "$now_min" -ge 235 ] && [ "$now_min" -le 305 ]; then
     die "Appdata-Backup-Fenster (Mo 04:00-05:00 Uhr)."
   fi
-fi
+}
+refuse_in_window
 
 N=$(running_accounts) || die "API nicht erreichbar: $API"
 if [ "$N" -gt 0 ]; then
@@ -140,6 +148,7 @@ if [ "$N" -gt 0 ]; then
   esac
 fi
 
+refuse_in_window      # nach --wait können Stunden vergangen sein
 on_host "test -f $TEMPLATE" || die "Template $TEMPLATE fehlt."
 on_host "grep -q -- '--cap-add=NET_ADMIN' $TEMPLATE && grep -q -- '--device=/dev/net/tun' $TEMPLATE" \
   || die "Template ohne NET_ADMIN/tun: erst das Template reparieren (Recreate-Checkliste)."
