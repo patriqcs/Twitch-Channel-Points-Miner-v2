@@ -490,9 +490,10 @@ Schleifenrunde ist `_cycle()`.
 - Grenzen: Router, Modelle, andere Module und Abhängigkeiten brauchen weiter ein volles
   Ausrollen. Bis zum nächsten Neuerstellen weicht der laufende Code vom Image ab.
 - Falle: `self._stop = threading.Event()` verdeckt `threading.Thread._stop`; `join()` und
-  `is_alive()` werfen dann `TypeError`. Im QuestManager heißt das Event jetzt `_halt`. Die
-  anderen Manager (heist, chat_redeem, web_redeem, proxy_monitor, manager) haben dasselbe
-  Muster, werden aber nirgends gejoint.
+  `is_alive()` werfen dann `TypeError`. In allen vier Manager-Threads (Quest, Heist,
+  Chat-Einlösen, Webseite-Einlösen) heißt das Event seit `cf0ebb2` `_halt`. Die übrigen
+  Manager (Proxy-, Watch-, Stream-Gate-Monitor, MinerManager) sind keine Threads und
+  nicht betroffen.
 
 **3. Linien-Wahl live geprüft (13.12., 12:12 Uhr).** Über `POST /api/quest/select` auf
 Entorons Linie und zurück auf Pliprin. Twitch nimmt die Auswahl auch für eine gesperrte
@@ -537,12 +538,8 @@ von einem doppelt gezählten nicht unterscheiden. Im Zweifel sagt die Anzeige �
   Kampagnen (z. B. Fallout 76).
 - Linien: Zählen die Minuten auf einer frisch freigeschalteten Linie? Zeigt sich, wenn der
   erste Great Ball fertig ist (rechnerisch 15.12.).
-- Probe: Ein einzelner Kanal bleibt die Auskunft für „nicht verfügbar". Manche Kanäle führen
-  nur einen Teil der Kampagnen ihrer Kategorie (am 13.12. ein Fallout-Kanal nur mit der
-  Schau-Kampagne); fehlt dort eine Schau-Belohnung, sperrt das Modul sie weiter 6 h.
-- Anzeige: Warten zwei Great Balls auf den laufenden, nennt die Kopfzeile „weiter in 59 min"
-  (Platzhalter in `plan`), obwohl es erst mit dem nächsten Fensterende weitergeht.
-- Die anderen Manager tragen noch ein Event namens `_stop` (siehe Punkt 2, Falle).
+- Probe über nur einen Kanal, Platzhalter „weiter in 59 min" und `_stop` in den anderen
+  Manager-Threads: behoben am 13.12. um 15:25 Uhr (`cf0ebb2`, siehe unten).
 
 ## 2026-12-13 nachmittags: Optimierung für Bälle und Entwicklungen, Befunde der Prüfung
 
@@ -584,4 +581,24 @@ Ball-Track zu setzen, gibt es bewusst nicht: nimmt Twitch sie an, ist kein Weg z
 - `tests/test_bin_scripts.py` führt die Fernbefehle jetzt wirklich aus (Wegwerf-Verzeichnis
   statt Container); zehn gezielte Mutationen der Skripte machen je einen Test rot.
 
-Stand: 158 Tests, gut 50 Sekunden. Laufend: Image `08a75b0`, nachgeladen `6ce1e6b`.
+## 2026-12-13, 15:25 Uhr: drei Restpunkte behoben (`cf0ebb2`, voll ausgerollt, kein Account lief)
+
+- **„Nicht verfügbar" fragt mehrere Kanäle** (`_probe`, `_probe_unresolved`): Fehlt eine
+  Schau-Gruppe in der Antwort eines Kanals, entscheidet, ob der Kanal ihre Kampagne führt.
+  Führt er sie und die Gruppe fehlt trotzdem, bietet Twitch sie dem Account nicht an
+  (`absent`, 6 h). Führt er die Kampagne gar nicht, ist das keine Auskunft: das Modul fragt
+  bis zu drei verschiedene Kanäle je Runde (`PROBE_CHANNELS`). Führt keiner sie, heißt es
+  „gerade kein Kanal" (`nochannel`, eigener Hinweis im Tab); die Suche geht nach 30 Minuten
+  mit weiteren Kanälen weiter und wird nach vier erfolglosen Runden auf alle sechs Stunden
+  gestreckt (`PROBE_PATIENCE`). Erster echter Fall gleich nach dem Ausrollen: „D&D Red
+  Dragon Badge" zählt laut Kampagnentext nur auf dem Kanal /dnd; bisher stand dort
+  „für den Account nicht verfügbar", und gefragt wurde immer derselbe größte Kanal.
+- **Kopfzeile:** Great Balls, die auf den laufenden warten, tragen keine eigene Wartezeit
+  mehr in `plan` ein. Live geprüft: „weiter in 8 h 51 min (14.12., 00:18)" statt „59 min".
+- **Manager-Threads:** `_stop` heißt in Heist-, Chat-Einlösen- und Webseite-Einlösen-Manager
+  jetzt `_halt` (`tests/test_manager_threads.py`).
+
+Mit diesem Ausrollen ist auch `8619dbc` (Neulade-Modul, Skripte) im Container; die
+Abweichung zwischen Image und laufendem Code ist weg.
+
+Stand: 169 Tests, gut 50 Sekunden. Laufend: Image `cf0ebb2`, nichts nachgeladen.
