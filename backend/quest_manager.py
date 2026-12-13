@@ -46,6 +46,8 @@ DISCOVERY_RETRY = 1800.0     # s bis zum nächsten Versuch nach einem Fehler
 PROBE_INTERVAL = 6 * 3600.0  # s, bis der echte Stand einer Kategorie-Gruppe neu geprüft wird
 PROBE_RETRY = 1800.0         # s nach einem Fehlversuch (kein Live-Kanal, GQL-Fehler)
 PROBE_GAP = 20.0             # s Abstand zwischen zwei Routine-Prüfungen
+PROBE_CHANNELS = 3           # so viele Kanäle je Runde fragen, bevor „kein Kanal führt sie" gilt
+PROBE_PATIENCE = 4           # so viele erfolglose Runden im 30-min-Takt, danach alle 6 h
 SUB_CHECK_GAP = 300.0        # s zwischen zwei Blicken auf dieselbe Kampagne nach einem Sub
 SUB_CHECK_TRIES = 6          # Kanal-Antworten je Kampagne und Messung
 SUB_CHECK_MISSES = 12        # so oft darf die Suche nach einem Kanal leer ausgehen
@@ -99,6 +101,7 @@ class QuestManager(threading.Thread):
         # bei Vorbedingungen): group_id -> {"locked", "self"}.
         self._avail: dict = {}
         self._probe_due: dict = {}      # frozenset(Kategorie-IDs) -> monotonic
+        self._probe_round: dict = {}    # frozenset(Kategorie-IDs) -> {"asked", "n", "rounds"}
         self._probe_first = None        # diese Kategorie-Gruppe als Nächstes prüfen
         self._last_probe = 0.0
         self._owned_sets: "set | None" = None
@@ -604,7 +607,9 @@ class QuestManager(threading.Thread):
         with self._lock:
             first = not self.discovered
             self.discovered = found
-        self._probe_due = {}            # echten Stand neu prüfen
+        # Echten Stand neu prüfen. Wie oft schon erfolglos nach einem Kanal gesucht
+        # wurde (_probe_round), bleibt stehen: sonst würde die Suche nie seltener.
+        self._probe_due = {}
         if fresh or first:
             # Auch nach einem Neustart (nichts „neu") sofort die Seed-Lanes bilden.
             self.last_refresh = 0.0
@@ -626,7 +631,16 @@ class QuestManager(threading.Thread):
     def _probe(self, token, proxies, fp):
         """Höchstens eine Kategorie-Gruppe pro Tick: Live-Kanal suchen und dessen
         Kanal-Fortschritt lesen. Der zeigt, was der Account dort wirklich verdienen
-        kann (gesperrt = `self` fehlt, fertig = CLAIMED, nicht verfügbar = fehlt ganz)."""
+        kann (gesperrt = `self` fehlt, fertig = CLAIMED).
+
+        Fehlt eine Gruppe in der Antwort, kommt es darauf an, ob der Kanal ihre
+        Kampagne überhaupt führt:
+        - ja: Twitch bietet die Gruppe dem Account nicht an -> „nicht verfügbar", 6 h.
+        - nein: der Kanal nimmt an der Kampagne nicht teil, das ist keine Auskunft.
+          Dann fragt die nächste Prüfung einen anderen Kanal, bis zu PROBE_CHANNELS je
+          Runde. Führt keiner sie, gilt „gerade kein Kanal"; die Suche geht nach
+          30 Minuten mit weiteren Kanälen weiter und wird nach PROBE_PATIENCE
+          erfolglosen Runden seltener."""
         targets = self._probe_targets()
         mono = time.monotonic()
         first, self._probe_first = self._probe_first, None
@@ -638,8 +652,14 @@ class QuestManager(threading.Thread):
             return
         self._last_probe = mono
         self._probe_due[key] = mono + PROBE_RETRY
-        node = self._directory_node(token, proxies, fp, set(key), limit=2)
+        rnd = self._probe_round.setdefault(key, {"asked": set(), "n": 0, "rounds": 0})
+        node = self._directory_node(token, proxies, fp, set(key), exclude=rnd["asked"], limit=2)
         if not node or not node.get("id"):
+            if rnd["asked"]:
+                # Alle Live-Kanäle der Kategorie sind durch: die Runde endet ohne Fund,
+                # die nächste beginnt wieder beim größten.
+                self._probe_unresolved(key, targets[key], rnd, mono)
+                rnd["asked"].clear()
             return
         try:
             cp = self._gql(token, proxies, fp, "DropChannelCampaignsProgress",
@@ -647,20 +667,51 @@ class QuestManager(threading.Thread):
         except Exception as e:  # noqa: BLE001
             logger.debug("probe %s failed: %s", node.get("login"), e)
             return
-        info = quest.parse_availability(cp.get("channelDropCampaignsProgress"))
-        self._sub_observe(cp.get("channelDropCampaignsProgress"), complete=False)
+        answer = cp.get("channelDropCampaignsProgress") or []
+        info = quest.parse_availability(answer)
+        self._sub_observe(answer, complete=False)
         if not info:
             # Kanal ohne aktivierte Drops: seine Antwort ist leer und sagt nichts
             # darüber, ob der Account die Belohnung verdienen kann (gemessen 13.12.).
             # Nicht als „nicht verfügbar" werten; in 30 min noch einmal nachsehen.
             return
+        carried = {c.get("id") for c in answer}
+        campaign_of = {g["id"]: c["id"] for c in self.discovered for g in c["groups"]}
+        rnd["asked"].add(node["login"])
+        rnd["n"] += 1
         with self._lock:
             self._avail.update(info)
+            unknown = []
             for gid in targets[key]:
-                if gid not in info:
+                if gid in info:
+                    continue
+                if campaign_of.get(gid) in carried:
                     self._avail[gid] = {"locked": True, "self": None, "absent": True}
+                else:
+                    unknown.append(gid)     # dieser Kanal führt die Kampagne nicht
             quest.apply_availability(self.lanes, self._avail)
-        self._probe_due[key] = mono + PROBE_INTERVAL
+        if not unknown:
+            self._probe_due[key] = mono + PROBE_INTERVAL
+            self._probe_round.pop(key, None)
+        elif rnd["n"] < PROBE_CHANNELS:
+            self._probe_due[key] = mono     # gleich (nach PROBE_GAP) einen anderen Kanal fragen
+        else:
+            self._probe_unresolved(key, unknown, rnd, mono)
+
+    def _probe_unresolved(self, key, group_ids, rnd, mono):
+        """Runde ohne Fund beenden: Gruppen, deren Kampagne kein gefragter Kanal führte,
+        gelten als „gerade kein Kanal". Schon geklärte Gruppen bleiben, wie sie sind."""
+        with self._lock:
+            for gid in group_ids:
+                known = self._avail.get(gid)
+                if known is None or known.get("nochannel") or not known.get("locked"):
+                    self._avail[gid] = {"locked": True, "self": None, "absent": True,
+                                        "nochannel": True}
+            quest.apply_availability(self.lanes, self._avail)
+        rnd["n"] = 0
+        rnd["rounds"] += 1
+        self._probe_due[key] = mono + (PROBE_RETRY if rnd["rounds"] < PROBE_PATIENCE
+                                       else PROBE_INTERVAL)
 
     def _refresh_badges(self, token, proxies, fp):
         try:
@@ -679,6 +730,7 @@ class QuestManager(threading.Thread):
             if self._owned_sets is not None and owned != self._owned_sets:
                 # Neues Abzeichen kann eine gesperrte Stufe öffnen (Plinfa -> Pliprin).
                 self._probe_due = {}
+                self._probe_round = {}
                 self.last_refresh = 0.0
             self._owned_sets = owned
         except Exception as e:  # noqa: BLE001

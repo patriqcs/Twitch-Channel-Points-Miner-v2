@@ -66,6 +66,11 @@ def test_first_great_ball_and_selected_line_fill_their_day_in_one_session(monkey
     assert [s["reason"] for s in sessions] == ["Sitzung beendet"], sim.text()
     # 20 Pflichtminuten, dann läuft die Sitzung höchstens 8 Minuten aus.
     assert 20 <= sessions[0]["minutes"] <= 30
+    # Die Anzeige „weiter um …" nennt das nächste Fensterende (rund 24 h nach dem
+    # Beginn), keinen Platzhalter für die wartenden Bälle.
+    decision = sim.m.decision
+    assert decision.action == "idle"
+    assert timedelta(hours=23, minutes=55) < decision.resume_at - T0 < timedelta(hours=24, minutes=10)
     sim.views()
 
 
@@ -404,3 +409,96 @@ def test_follow_up_stops_after_a_handful_of_channels(monkeypatch):
 
     asked = [ch for t, ch in twitch.progress_asked if t >= sub_at]
     assert len(asked) == 6 and len(set(asked)) == 6
+
+
+
+# ------------------------------------------------------------------ „nicht verfügbar"
+def _xeno(**kw):
+    return Campaign("camp-xeno", "Xeno Drops", [
+        Group("xeno", "Xeno Emote", minutes=30, days=1, categories=("77",), **kw)], END, game="77")
+
+
+def _other_done():
+    """Zweite Kampagne derselben Kategorie, schon erledigt: Kanäle, die nur sie
+    führen, antworten nicht leer."""
+    return Campaign("camp-other", "Xeno Altbestand", [
+        Group("other", "Altes Emote", minutes=30, days=1, categories=("77",), claimed=True)],
+        END, game="77", started=True)
+
+
+def _probes(sim, twitch):
+    """Kanäle in der Reihenfolge, in der das Modul sie bis zum ersten Schauen nach
+    ihrem Fortschritt gefragt hat (jeder einmal genannt)."""
+    first = min((t for t, msg, _ in sim.lines if msg.startswith("Schaue ")), default=None)
+    asked = [ch for t, ch in twitch.progress_asked if first is None or t <= first]
+    return list(dict.fromkeys(asked))
+
+
+def test_reward_is_not_written_off_because_the_biggest_channel_lacks_its_campaign(monkeypatch):
+    twitch = FakeTwitch(Clock(T0), [_xeno(), _other_done()], [
+        Channel("g_part", game="77", viewers=5000, only=("camp-other",)),
+        Channel("g_ok", game="77", viewers=100)])
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(hours=2)
+
+    assert twitch.group("xeno").claimed, sim.text()
+    assert twitch.minutes_on("g_part") == 0
+    assert _probes(sim, twitch)[:2] == ["g_part", "g_ok"]
+
+
+def test_group_missing_on_a_channel_that_carries_its_campaign_is_unavailable_at_once(monkeypatch):
+    duo = Campaign("camp-duo", "Duo Drops", [
+        Group("duo-a", "Emote A", minutes=30, days=1, categories=("77",)),
+        Group("duo-b", "Emote B", minutes=30, days=1, categories=("77",), hidden=True)],
+        END, game="77")
+    twitch = FakeTwitch(Clock(T0), [duo], [Channel("g1", game="77"), Channel("g2", game="77", viewers=10)])
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(hours=2)
+
+    assert twitch.group("duo-a").claimed and twitch.group("duo-b").watched == 0
+    # Ein Kanal reicht als Auskunft: er führt die Kampagne, die Gruppe fehlt trotzdem.
+    assert _probes(sim, twitch) == ["g1"]
+    view = {g["id"]: g for c in sim.m.campaigns_view() for g in c["groups"]}
+    assert (view["duo-b"]["state"], view["duo-b"]["absent"], view["duo-b"]["nochannel"]) == (
+        "locked", True, False)
+
+
+def test_campaign_no_asked_channel_carries_is_looked_for_further_and_found(monkeypatch):
+    # Die vier größten Kanäle führen die Kampagne nicht; einer, der sie führt, geht erst
+    # nach 25 Minuten live.
+    channels = [Channel(f"p{i}", game="77", viewers=5000 - i, only=("camp-other",))
+                for i in (1, 2, 3, 4)]
+    channels.append(Channel("g_ok", game="77", viewers=100, live=False))
+    twitch = FakeTwitch(Clock(T0), [_xeno(), _other_done()], channels)
+    sim = Sim(monkeypatch, twitch, settings={"QUEST_POOL": "g_ok"})
+
+    sim.run(minutes=25)
+    # Erste Runde: drei verschiedene Kanäle gefragt, nichts geschaut, und die Anzeige
+    # sagt „kein Kanal", nicht „für den Account nicht verfügbar".
+    assert _probes(sim, twitch) == ["p1", "p2", "p3"]
+    assert twitch.minute_log == []
+    view = {g["id"]: g for c in sim.m.campaigns_view() for g in c["groups"]}
+    assert (view["xeno"]["state"], view["xeno"]["nochannel"]) == ("locked", True)
+
+    twitch.channels["g_ok"].live = True
+    sim.run(hours=2, coarse=True)
+
+    assert twitch.group("xeno").claimed, sim.text()
+    assert _probes(sim, twitch) == ["p1", "p2", "p3", "p4", "g_ok"]
+    assert sum(twitch.minutes_on(f"p{i}") for i in (1, 2, 3, 4)) == 0
+
+
+def test_search_for_a_carrying_channel_slows_down_when_nothing_turns_up(monkeypatch):
+    channels = [Channel(f"p{i}", game="77", viewers=5000 - i, only=("camp-other",))
+                for i in (1, 2, 3, 4)]
+    twitch = FakeTwitch(Clock(T0), [_xeno(), _other_done()], channels)
+    sim = Sim(monkeypatch, twitch)
+
+    sim.run(hours=24, coarse=True)
+
+    # Vier Runden im Halbstunden-Takt (8 Abfragen bei vier Kanälen), danach nur noch
+    # alle sechs Stunden eine Runde: in 24 Stunden kommen so höchstens 20 zusammen.
+    assert 8 <= len(twitch.progress_asked) <= 20
+    assert twitch.minute_log == [] and sim.messages("Schaue ") == []

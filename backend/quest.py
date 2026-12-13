@@ -843,8 +843,11 @@ def group_view(g: dict, lane: "dict | None", info: "dict | None", owned: set,
         state = "manual"
     # absent: Twitch führt die Gruppe für den Account gar nicht (Region, Kontingent,
     # fehlende Vorstufe) -- anders als "Vorbedingung nicht erfüllt" (self fehlt).
+    # nochannel: kein gefragter Live-Kanal führte die Kampagne; das sagt nichts über
+    # den Account und wird alle 30 Minuten neu geprüft.
     return {"state": state, "watched": minutes, "grants": grants,
             "absent": state == "locked" and bool(info and info.get("absent")),
+            "nochannel": state == "locked" and bool(info and info.get("nochannel")),
             "checked": bool(info) or bool(lane and not lane.get("seed"))}
 
 
@@ -1477,12 +1480,15 @@ def plan(lanes: list, selected_lane, now: datetime, priority: list,
     blocked = blocked or {}
     open_lanes = []
     waits = []
+    queued = False
     for lane in lanes:
         r = ready_at(lane, now)
         if r is None:
             continue
         if twin_queued(lane, lanes):
-            waits.append(now + timedelta(hours=1))   # kommt dran, wenn der laufende fertig ist
+            # Kommt dran, wenn der laufende Zwilling ganz fertig ist. Wann es weitergeht,
+            # bestimmt dessen eigene Wartezeit; eine eigene hat diese Lane nicht.
+            queued = True
             continue
         until = blocked.get(lane.key)
         if until is not None and until > now:
@@ -1492,6 +1498,10 @@ def plan(lanes: list, selected_lane, now: datetime, priority: list,
         else:
             waits.append(r)
     if not open_lanes and not waits:
+        if queued:
+            # Der laufende Zwilling kann gerade selbst nicht weiter: später nachsehen.
+            return Decision("idle", resume_at=now + timedelta(hours=1),
+                            reason="wartet auf die laufende gleiche Belohnung")
         return Decision("done", reason="keine offene Lane mehr")
     if not open_lanes:
         return Decision("idle", resume_at=min(waits),

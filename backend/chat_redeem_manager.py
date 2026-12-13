@@ -46,7 +46,8 @@ class ChatRedeemManager(threading.Thread):
         super().__init__(name="chat-redeem-manager", daemon=True)
         self.poll_interval = poll_interval
         self.balance_refresh = balance_refresh
-        self._stop = threading.Event()
+        # Nicht `_stop`: so heißt eine interne Methode von threading.Thread (join/is_alive).
+        self._halt = threading.Event()
         self._lock = threading.Lock()
 
         # config snapshot (refreshed each tick)
@@ -77,12 +78,12 @@ class ChatRedeemManager(threading.Thread):
 
     # ------------------------------------------------------------------ lifecycle
     def stop(self):
-        self._stop.set()
+        self._halt.set()
         self._deactivate(announce=False)
 
     def run(self):
         logger.info("Chat-redeem manager started.")
-        while not self._stop.wait(self.poll_interval):
+        while not self._halt.wait(self.poll_interval):
             try:
                 self._tick()
             except Exception:  # noqa: BLE001
@@ -340,7 +341,7 @@ class ChatRedeemManager(threading.Thread):
         try:
             while True:
                 # the module may have been stopped while we were queued
-                if not self._active or self._stop.is_set():
+                if not self._active or self._halt.is_set():
                     return
 
                 # Honor the cooldowns configured on the "Einlösen" page: a per-
@@ -394,7 +395,7 @@ class ChatRedeemManager(threading.Thread):
                     announced_queue = True
                     self._note_trigger(entry, nick, ok=False,
                                        message=f"eingereiht – feuert nach Cooldown (~{wait:.0f}s)")
-                if self._stop.wait(min(wait, 3.0)):
+                if self._halt.wait(min(wait, 3.0)):
                     return  # interruptible wait; re-check on the next loop
         finally:
             if queued_here:

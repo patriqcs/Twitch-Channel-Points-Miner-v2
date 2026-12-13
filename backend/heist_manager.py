@@ -34,7 +34,8 @@ class HeistManager(threading.Thread):
         super().__init__(name="heist-manager", daemon=True)
         self.poll_interval = poll_interval
         self.online_recheck = online_recheck
-        self._stop = threading.Event()
+        # Nicht `_stop`: so heißt eine interne Methode von threading.Thread (join/is_alive).
+        self._halt = threading.Event()
 
         self._lock = threading.Lock()
         self._cfg: dict | None = None
@@ -94,13 +95,13 @@ class HeistManager(threading.Thread):
 
     # ------------------------------------------------------------------ lifecycle
     def stop(self):
-        self._stop.set()
+        self._halt.set()
         self._teardown_observer()
 
     def run(self):
         logger.info("Heist manager started.")
         heist.load_cooldowns()  # restore per-account cooldowns across restarts
-        while not self._stop.wait(self.poll_interval):
+        while not self._halt.wait(self.poll_interval):
             try:
                 self._tick()
             except Exception:  # noqa: BLE001

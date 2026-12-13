@@ -39,7 +39,8 @@ class WebRedeemManager(threading.Thread):
         super().__init__(name="web-redeem-manager", daemon=True)
         self.poll_interval = poll_interval
         self.balance_refresh = balance_refresh
-        self._stop = threading.Event()
+        # Nicht `_stop`: so heißt eine interne Methode von threading.Thread (join/is_alive).
+        self._halt = threading.Event()
         self._lock = threading.Lock()
 
         # config snapshot (refreshed each tick)
@@ -67,12 +68,12 @@ class WebRedeemManager(threading.Thread):
 
     # ------------------------------------------------------------------ lifecycle
     def stop(self):
-        self._stop.set()
+        self._halt.set()
         self._teardown_announcer()
 
     def run(self):
         logger.info("Web-redeem manager started.")
-        while not self._stop.wait(self.poll_interval):
+        while not self._halt.wait(self.poll_interval):
             try:
                 self._tick()
             except Exception:  # noqa: BLE001

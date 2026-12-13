@@ -98,6 +98,7 @@ function lockReason(g: QuestGroup): string | null {
     const from = (src.length ? src : g.prereq.sources).map((s) => `${s.group} (${s.requirement})`);
     return `Braucht zuerst ${g.prereq.name}.` + (from.length ? ` Herkunft: ${from.join(" oder ")}.` : " Derzeit nicht mehr verdienbar.");
   }
+  if (g.nochannel) return "Gerade führt kein Live-Kanal der Kategorie diese Kampagne. Das Modul sucht weiter und beginnt, sobald einer sie führt.";
   if (g.absent) return "Twitch bietet diese Belohnung dem Account gerade nicht an (Vorstufe, Region oder Kontingent).";
   return "Vorbedingung bei Twitch nicht erfüllt.";
 }

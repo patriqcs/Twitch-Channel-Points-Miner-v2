@@ -54,6 +54,7 @@ class Group:
     pool: tuple = ()             # Truhe: das erste noch fehlende Abzeichen wird vergeben
     subs: int = 0                # Sub-Gruppe: so viele Subs verlangt sie
     counts: bool = True          # False: Twitch zählt hier nie (Stillstand nachstellen)
+    hidden: bool = False         # Twitch bietet die Gruppe dem Account nicht an (fehlt überall)
     # Stand des Accounts
     watched: int = 0
     grants: int = 0
@@ -195,7 +196,7 @@ class FakeTwitch:
         for c in self.campaigns:
             if not c.started:
                 continue
-            groups = [g for g in c.groups if self.unlocked(g)]
+            groups = [g for g in c.groups if self.unlocked(g) and not g.hidden]
             if self.inventory == "selected_only":
                 groups = [g for g in groups
                           if not g.lane or self.selection.get(g.track) == g.lane]
@@ -211,7 +212,7 @@ class FakeTwitch:
             return {"channelDropCampaignsProgress": []}
         out = []
         for c in self._carried(ch):
-            groups = [g for g in c.groups if ch.game in g.categories]
+            groups = [g for g in c.groups if ch.game in g.categories and not g.hidden]
             if groups:
                 out.append(self._campaign(c, groups))
         return {"channelDropCampaignsProgress": out}
@@ -292,8 +293,8 @@ class FakeTwitch:
         """Gruppen der Kampagne, die auf einem Kanal dieser Kategorie gerade zählen."""
         out, same = [], {}
         for g in c.groups:
-            if (g.subs or g.claimed or not g.counts or game not in g.categories
-                    or not self.unlocked(g)):
+            if (g.subs or g.claimed or g.hidden or not g.counts
+                    or game not in g.categories or not self.unlocked(g)):
                 continue
             if g.lane:
                 if self.selection.get(g.track) == g.lane:

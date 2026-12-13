@@ -839,6 +839,30 @@ def test_plan_skips_untouched_twins_while_one_is_running():
     assert quest.plan([a, b, c], None, NOW, []).lane in (b, c)
 
 
+def test_waiting_twins_do_not_invent_a_resume_time():
+    # Der laufende Ball ist für heute voll (sein Fenster endet in 9 Stunden), die beiden
+    # anderen warten auf ihn: weiter geht es mit dem Fensterende, nicht „in einer Stunde".
+    a, b, c = _balls()
+    a.minutes, a.grants = 20, 1
+    a.window_end = NOW + timedelta(hours=9)
+
+    d = quest.plan([a, b, c], None, NOW, [])
+
+    assert (d.action, d.resume_at) == ("idle", NOW + timedelta(hours=9))
+
+
+def test_waiting_twins_stay_planned_when_the_running_copy_cannot_continue():
+    # Kann der laufende Ball gerade selbst nicht weiter (Vorbedingung fehlt), sind die
+    # wartenden nicht „fertig": später noch einmal nachsehen.
+    a, b, c = _balls()
+    a.minutes, a.grants = 5, 1
+    a.preconditions_met = False
+
+    d = quest.plan([a, b, c], None, NOW, [])
+
+    assert (d.action, d.resume_at) == ("idle", NOW + timedelta(hours=1))
+
+
 # ---------------------------------------------------------------- Ausbaustufe 3
 def _single(name, cats, end=None, campaign="c-" , minutes=30):
     """Einmalige Belohnung ohne Lane-Auswahl (30 min, 1 Tag)."""

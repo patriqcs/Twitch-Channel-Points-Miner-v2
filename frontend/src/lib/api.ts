@@ -391,6 +391,8 @@ export interface QuestGroup {
   state: "done" | "running" | "waiting" | "ready" | "locked" | "sub" | "item" | "manual";
   grants: number;
   absent: boolean;
+  // kein gefragter Live-Kanal führte die Kampagne (sagt nichts über den Account)
+  nochannel?: boolean;
   checked: boolean;
   progress: QuestLane | null;
   eta: string | null;
