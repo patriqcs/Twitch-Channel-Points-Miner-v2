@@ -265,3 +265,45 @@ def test_sub_measurement_is_still_shown_after_a_restart(monkeypatch):
 
     assert sim.m.sub_advice()["measure"]["state"] == "multi"
     assert len(sim.messages("Sub erkannt")) == 1          # nach dem Neustart nicht noch einmal
+
+
+def test_lines_of_a_started_campaign_are_planned_even_without_auto_release(monkeypatch):
+    # Auto-Freigabe aus und nie von Hand freigegeben: die Kampagne läuft nur, weil sie
+    # begonnen wurde. Ihre übrigen Linien müssen trotzdem eingeplant werden, auch wenn
+    # das Inventar nur die gewählte Linie führt.
+    day_start = T0 - timedelta(minutes=20)
+    lines = _lines(watched=20, grants=1, window=(day_start, day_start + timedelta(days=1)))
+    twitch = FakeTwitch(Clock(T0), [lines], [Channel("jc1")], owned=["piplup"],
+                        selection={TRACK: "lane-prinplup"}, inventory="selected_only")
+    sim = Sim(monkeypatch, twitch, settings={"QUEST_AUTO_NEW": "0"})
+    sim.run(minutes=30)
+
+    twitch.owned.append("psyduck")
+    sim.run(hours=1, minutes=30)
+
+    golduck = twitch.group("golduck")
+    assert twitch.selections == ["lane-golduck"], sim.text()
+    assert (golduck.watched, golduck.grants) == (20, 1)
+
+
+def test_empty_channel_answer_does_not_mark_the_reward_unavailable(monkeypatch):
+    # In der Kategorie ist gerade nur ein Kanal ohne aktivierte Drops live. Sein
+    # Kanal-Fortschritt ist leer (so gemessen am 13.12.) und sagt nichts darüber, ob
+    # der Account die Belohnung verdienen kann.
+    xeno = Campaign("camp-xeno", "Xeno Drops", [
+        Group("xeno", "Xeno Emote", minutes=30, days=1, categories=("77",))], END, game="77")
+    twitch = FakeTwitch(Clock(T0), [xeno], [
+        Channel("g_plain", game="77", viewers=5000, drops=False),
+        Channel("g_ok", game="77", viewers=100, live=False)])
+    sim = Sim(monkeypatch, twitch, settings={"QUEST_POOL": "g_ok"})
+
+    sim.run(minutes=40)
+    lane = next(lane for lane in sim.m.lanes if lane.group_id == "xeno")
+    assert not lane.locked, sim.text()
+    assert twitch.minute_log == []
+
+    twitch.channels["g_ok"].live = True       # ein Kanal mit Drops geht live
+    sim.run(hours=2)
+
+    assert twitch.group("xeno").claimed, sim.text()
+    assert twitch.minutes_on("g_plain") == 0

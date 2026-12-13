@@ -502,9 +502,12 @@ class QuestManager(threading.Thread):
                          inv.get("viewerRewardDropCampaignsInProgress") or []}
         self._sub_observe(inv.get("viewerRewardDropCampaignsInProgress"), complete=True)
         self._sub_observe(extra, complete=False)
-        # Freigegebene, aber noch nicht begonnene Kampagnen anstoßen.
+        # Freigegebene, aber noch nicht begonnene Kampagnen anstoßen. Begonnene zählen
+        # mit: ihre nicht gewählten Linien führt das Inventar nicht, und ohne Auto-
+        # Freigabe wären sie sonst nie in der Planung.
         seeds = [c["raw"] for c in self.discovered
-                 if quest.campaign_state(c["id"], c["auto_key"], False, cfg, c) == "on"]
+                 if quest.campaign_state(c["id"], c["auto_key"], c["id"] in inventory_ids,
+                                         cfg, c) == "on"]
         lanes = quest.parse_campaigns(data, now=_now(), extra=extra, seeds=seeds)
         owned = {b.get("set_id") for b in self.badges}
         off = set(cfg.get("campaigns_off") or [])
@@ -628,6 +631,11 @@ class QuestManager(threading.Thread):
             return
         info = quest.parse_availability(cp.get("channelDropCampaignsProgress"))
         self._sub_observe(cp.get("channelDropCampaignsProgress"), complete=False)
+        if not info:
+            # Kanal ohne aktivierte Drops: seine Antwort ist leer und sagt nichts
+            # darüber, ob der Account die Belohnung verdienen kann (gemessen 13.12.).
+            # Nicht als „nicht verfügbar" werten; in 30 min noch einmal nachsehen.
+            return
         with self._lock:
             self._avail.update(info)
             for gid in targets[key]:
