@@ -128,6 +128,8 @@ class QuestManager(threading.Thread):
         self._stall_blocks: dict = {}   # lane.key -> {"until", "name"}: wegen Stillstand pausiert
         self._state_loaded = False
         self._state_saved = ""
+        self._log_loaded = False        # erst nach dem Lesen wird der Verlauf gesichert
+        self._log_saved = ""
         self._error_since: "datetime | None" = None
         self._history: "dict | None" = None   # {"badges": {set: {...}}, "emotes": {...}}
         self._subs: "dict | None" = None      # Sub-Messung {"seen", "events"} (quest.sub_observe)
@@ -151,6 +153,7 @@ class QuestManager(threading.Thread):
             self._wake.wait(self.tick)
             self._wake.clear()
         self._stop_watch("Manager gestoppt")
+        self._save_log()
         logger.info("Quest manager stopped.")
 
     def _cycle(self):
@@ -166,10 +169,13 @@ class QuestManager(threading.Thread):
         else:
             self._error_since = None
         self._save_state()
+        self._save_log()
 
     # ------------------------------------------------------------ helpers
     def _log(self, msg: str, event: bool = False):
-        line = f"{_local_now().strftime('%H:%M:%S')} {msg}"
+        # Mit Datum: der gespeicherte Verlauf reicht über mehrere Tage
+        # (quest.log_view kürzt heutige Zeilen für die Anzeige auf die Uhrzeit).
+        line = f"{_local_now().strftime('%Y-%m-%d %H:%M:%S')} {msg}"
         with self._lock:
             self.log.append(line)
         logger.info("[quest] %s", msg)
@@ -181,6 +187,44 @@ class QuestManager(threading.Thread):
                     s.commit()
             except Exception:  # noqa: BLE001
                 logger.exception("quest event not recorded")
+
+    # Der Verlauf im Tab übersteht Neustarts (montägliches Backup, Auto-Update,
+    # Ausrollen): sonst ist morgens nicht mehr nachzulesen, was nachts lief.
+    def _load_log(self):
+        import json as _json
+        try:
+            with Session(engine) as s:
+                raw = quest._get(s, quest.LOG_KEY, "") or "[]"
+        except Exception:  # noqa: BLE001
+            # Nicht gelesen heißt nicht leer: nichts überschreiben, nächste Runde wieder.
+            logger.exception("quest log not loaded")
+            return
+        try:
+            stored = _json.loads(raw)
+        except ValueError:
+            stored = []
+        with self._lock:
+            merged = quest.merge_log(stored, list(self.log))
+            self.log.clear()
+            self.log.extend(merged)
+        self._log_saved = raw
+        self._log_loaded = True
+
+    def _save_log(self):
+        if not self._log_loaded:
+            return
+        import json as _json
+        try:
+            with self._lock:
+                dump = _json.dumps(list(self.log), ensure_ascii=False)
+            if dump == self._log_saved:
+                return
+            with Session(engine) as s:
+                quest.set_setting(s, quest.LOG_KEY, dump)
+                s.commit()
+            self._log_saved = dump
+        except Exception:  # noqa: BLE001
+            logger.exception("quest log not saved")
 
     # Sperren und Stillstände überstehen Neustarts (sonst probiert das Modul nach
     # jedem Deploy dieselben nicht zählenden Kanäle noch einmal durch).
@@ -261,6 +305,8 @@ class QuestManager(threading.Thread):
         self._cfg = cfg
         if not self._state_loaded:
             self._load_state()
+        if not self._log_loaded:
+            self._load_log()
         if not cfg["enabled"]:
             if self.watch:
                 self._stop_watch("Modul deaktiviert")
@@ -354,7 +400,11 @@ class QuestManager(threading.Thread):
                     outcome = "day_done"
                 if outcome == "day_done":
                     self._lane_stalls.pop(lane.key, None)
-                    self._log(f"{quest.german_name(lane.name)}: Tag {lane.grants}/{lane.repeat_times} voll "
+                    # Der Tag, der gerade voll wurde. Eintägige Belohnungen führen bei
+                    # Twitch keinen Tageszähler (grantCount bleibt 0): dort Tag 1 von 1.
+                    day = min(max(lane.grants, self.watch["start_grants"] + 1),
+                              max(lane.repeat_times, 1))
+                    self._log(f"{quest.german_name(lane.name)}: Tag {day}/{lane.repeat_times} voll "
                               f"({lane.minutes}/{lane.required_minutes} min)", event=True)
                     # Nicht auf die Minute abschalten: die Sitzung bleibt offen, bis der
                     # Planer sie einer anderen Belohnung zuordnet oder sie ausläuft.
@@ -1392,7 +1442,7 @@ class QuestManager(threading.Thread):
                 "last_error": self.last_error,
                 "last_refresh_age": (time.monotonic() - self.last_refresh)
                 if self.last_refresh else None,
-                "log": list(self.log)[-30:],
+                "log": quest.log_view(list(self.log)[-30:], _local_now()),
             }
 
 

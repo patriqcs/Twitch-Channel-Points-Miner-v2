@@ -59,6 +59,7 @@ STREAK_CHANNELS_KEY = "QUEST_STREAK_CHANNELS"  # Kanäle mit Watch-Streak bevorz
 STATE_KEY = "QUEST_STATE"                  # Sperren/Stillstände (übersteht Neustarts)
 HISTORY_KEY = "QUEST_HISTORY"              # wann welches Abzeichen/Emote dazukam
 SUB_MEASURE_KEY = "QUEST_SUB_MEASURE"      # Sub-Zähler und Messungen (sub_observe)
+LOG_KEY = "QUEST_LOG"                      # Verlauf im Tab (übersteht Neustarts)
 JUST_CHATTING = "509658"
 
 DEFAULT_ACCOUNT = "patriQcs"
@@ -327,6 +328,37 @@ def from_iso(value) -> "datetime | None":
     except (TypeError, ValueError):
         return None
     return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+
+# ------------------------------------------------------------------ Verlauf
+# Zeilen des Verlaufs: "JJJJ-MM-TT HH:MM:SS Text" (Ortszeit). Er steht in der
+# Datenbank und reicht deshalb über mehrere Tage.
+_LOG_DATED = _re.compile(r"^(\d{4})-(\d{2})-(\d{2}) (.*)$", _re.S)
+
+
+def merge_log(stored, current: list) -> list:
+    """Gespeicherter Verlauf zuerst, dann was seit dem Start dazukam. Was schon
+    gespeichert ist, kommt nicht doppelt: beim Nachladen reicht der alte Manager
+    seine Zeilen an den neuen weiter. Unlesbares (kein Text, keine Liste) fällt weg."""
+    old = [line for line in stored if isinstance(line, str)] if isinstance(stored, list) else []
+    known = set(old)
+    return old + [line for line in current if line not in known]
+
+
+def log_view(lines: list, now: datetime) -> list:
+    """Verlauf für die Anzeige: heutige Zeilen nur mit Uhrzeit, ältere mit Datum.
+    Zeilen ohne Datum (aus der Zeit vor dem Speichern) bleiben, wie sie sind."""
+    today = now.strftime("%Y-%m-%d")
+    out = []
+    for line in lines:
+        m = _LOG_DATED.match(line)
+        if not m:
+            out.append(line)
+        elif line.startswith(today + " "):
+            out.append(m.group(4))
+        else:
+            out.append(f"{m.group(3)}.{m.group(2)}. {m.group(4)}")
+    return out
 
 
 @dataclass
