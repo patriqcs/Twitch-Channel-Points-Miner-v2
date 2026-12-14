@@ -629,12 +629,30 @@ Befehlszeile des Plugins); neun Verfälschungen des Skripts lassen je einen Test
 Gegen den echten Host mit gestellter Uhrzeit geprüft: Mo 07:25 und 07:44 Uhr gesperrt,
 Di 07:25 und Mo 04:10 Uhr frei.
 
-**Bekannt, nicht behoben:**
-- Der Verlauf im Tab liegt nur im Speicher (60 Einträge) und ist nach jedem Neustart leer, also
-  jeden Montag ab 07:30 Uhr und nach jedem Ausrollen. Nachlesbar bleibt die Nacht über
-  `docker logs`, bis der Container neu erstellt wird.
-- Log-Zeile bei eintägigen Belohnungen: „Tag 0/1 voll" statt „Tag 1/1" (kosmetisch).
-- „D&D Red Dragon Badge" zählt laut Kampagnentext nur auf dem Kanal /dnd. Die Suche fragt nur
-  Kanäle aus dem Verzeichnis der Kategorie, nicht den im Text genannten.
+**Verlauf übersteht Neustarts (`1e850d6`, vom Nutzer am 14.12. gewählt):** Der Verlauf im Tab
+lag nur im Speicher und war nach jedem Neustart leer, also jeden Montag ab 07:30 Uhr und nach
+jedem Ausrollen. Jetzt steht er in der Datenbank (`QUEST_LOG`, 60 Zeilen), wird beim Start
+gelesen und je Runde bei Änderung sowie beim Anhalten gesichert. Scheitert das Lesen, wird
+nichts überschrieben. Zeilen tragen intern ihr Datum; die Anzeige zeigt heutige nur mit
+Uhrzeit, ältere mit Tag und Monat (Frontend unverändert). Dazu die Log-Zeile bei eintägigen
+Belohnungen: „Tag 1/1 voll" statt „Tag 0/1 voll". `tests/test_quest_history.py` (13 Fälle,
+zwölf Verfälschungen des Codes erkannt). Ausgerollt um 14:10 Uhr per `bin/quest-hot.sh`, um
+14:11 Uhr voll per `bin/rollout.sh` (kein Account lief; erster Einsatz der berichtigten
+Sperre). Live geprüft: Die beiden Zeilen des Verlaufs standen nach dem Neuerstellen des
+Containers wieder im Tab, auch die eine noch ohne Datum aus dem alten Code.
 
-Stand: 181 Tests, rund 60 Sekunden. Laufend: Image `cf0ebb2`, nichts nachgeladen.
+**Beobachtet, nicht geändert:** In der ersten Minute nach einem Start steht die Entscheidung
+kurz auf „watch" („Kampagne ohne Lane-Auswahl braucht heute noch Minuten"). Vermutlich
+erscheinen erledigte Belohnungen aus der Kampagnenliste zunächst mit Platzhalter-Stand
+(WoTSteve stand kurz mit 0/15 da). Geschaut wurde beide Male nichts; nach rund 50 Sekunden
+hieß es wieder „alle Lanes für heute voll".
+
+**Bekannt, nicht behoben:**
+- „D&D Red Dragon Badge" zählt laut Kampagnentext nur auf dem Kanal /dnd. Die Suche fragt nur
+  Kanäle aus dem Verzeichnis der Kategorie, nicht den im Text genannten (am 14.12. angeboten,
+  vom Nutzer nicht gewählt).
+
+**Skill berichtigt:** `unraid-container-recreate` nennt keine Uhrzeiten mehr, sondern verweist
+auf das Memory `infra-zeitplan-stolperfallen` und nennt die Befehle zum Nachlesen am Host.
+
+Stand: 194 Tests, rund 70 Sekunden. Laufend: Image `1e850d6`, nichts nachgeladen.
