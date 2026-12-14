@@ -7,7 +7,7 @@
   `eta`/`late`/`minutes_left`, Reiter „Zeitplan“, Warnung „Frist in Gefahr“. Höchstens einmal pro Minute gerechnet.
 - **Reihenfolge von Hand:** `QUEST_ORDER` (Kampagnen-IDs), `PUT /api/quest/order`; Planer `campaign_rank`
   (gereihte zuerst, Rest nach Frist). UI: Ziehen oder Pfeile im Abschnitt „Wird gefarmt“.
-- **Tageslimit/Ruhezeit:** `QUEST_DAILY_MINUTES` (300), `QUEST_QUIET` („02:00-08:00“, lokale Zeit). Zähler
+- **Tageslimit/Ruhezeit:** `QUEST_DAILY_MINUTES` (300), `QUEST_QUIET` (Vorgabe „02:00-08:00“, lokale Zeit; eingestellt seit 2026-12-14 „00:00-09:15“). Zähler
   `QUEST_DAY_USAGE` zählt jede gemeldete Player-Minute pro Kalendertag (überlebt Neustarts). In der Pause wird
   nichts geschaut, der Stand aber weiter gepflegt. **Achtung:** Limit unter dem Tagesziel einer Belohnung
   (z. B. 30 bei 60 min/Fenster) heißt „nie fertig“ – rollierende Fenster verfallen; der Zeitplan zeigt das.
@@ -557,7 +557,8 @@ Claim-Knopf erscheint nur bei Spielgegenständen). Einen Versuch, eine Auswahl f
 Ball-Track zu setzen, gibt es bewusst nicht: nimmt Twitch sie an, ist kein Weg zurück bekannt.
 
 **Geändert (Entscheidung des Nutzers, 13.12.):**
-- Ruhezeit 03:00–09:00 Uhr statt 02:00–08:00 Uhr. Die nächtliche Sitzung beginnt um 00:18 Uhr
+- Ruhezeit 03:00–09:00 Uhr statt 02:00–08:00 Uhr (am 14.12. abends durch 00:00–09:15 Uhr
+  ersetzt, siehe dort). Die nächtliche Sitzung beginnt um 00:18 Uhr
   und dauert an manchen Tagen bis kurz nach 02:00 Uhr; die alte Ruhezeit schnitt dann ein
   Tagesziel ab (Impoleon und Lahmus je rund 6 Stunden später).
 - Reihenfolge von Hand: Great Balls (Platz 1), Entwicklungs-Linien (Platz 2). So verschiebt
@@ -604,14 +605,15 @@ Abweichung zwischen Image und laufendem Code ist weg.
 
 Stand: 169 Tests, gut 50 Sekunden. Laufend: Image `cf0ebb2`, nichts nachgeladen.
 
-## 2026-12-14: erste Nacht nach den Änderungen; Backup-Fenster im Ausroll-Skript berichtigt
+## 2026-12-14: erste Nacht nach den Änderungen; Backup-Fenster im Ausroll-Skript berichtigt; Ruhezeit 00:00–09:15 Uhr
 
 **Nacht 13./14.12. (aus dem Container-Log):** Start 00:18:10 Uhr, wie die Kopfzeile es
 angekündigt hatte. Great Ball Tag 2/3 voll um 00:39 Uhr, Pliprin Tag 2/3 um 00:54 Uhr auf
 demselben Kanal (Pliprins Fenster öffnete erst 00:35 Uhr und zählte ab da mit): eine Sitzung,
 38 Minuten. Um 02:03 Uhr begann das Modul von selbst die neue Kampagne „Merlies" und schaltete
 das Abzeichen um 02:34 Uhr frei. 70 von 300 Minuten, keine Fehler. Der Linien-Test vom 13.12.
-hatte keine Nachwirkung: Pliprin zählte normal weiter. Nächster Start: 15.12., 00:19 Uhr.
+hatte keine Nachwirkung: Pliprin zählte normal weiter. Nächster Start war für 15.12., 00:19 Uhr
+angekündigt; mit der Ruhezeit vom Abend (unten) wird es 09:15 Uhr.
 
 **Erster echter Neustart seit `cf0ebb2`:** Das Appdata-Backup hielt den Container am Montag um
 07:30:02 Uhr an und startete ihn um 07:30:03 Uhr wieder (3,2 MB, eine Sekunde). Das
@@ -647,7 +649,36 @@ erscheinen erledigte Belohnungen aus der Kampagnenliste zunächst mit Platzhalte
 (WoTSteve stand kurz mit 0/15 da). Geschaut wurde beide Male nichts; nach rund 50 Sekunden
 hieß es wieder „alle Lanes für heute voll".
 
+**Ruhezeit 00:00–09:15 Uhr (Entscheidung des Nutzers, 14.12. 19:25 Uhr; nur Einstellung):** Es
+gibt zwei Nachtregeln, die einander nicht kennen. Der Tag/Nacht-Rhythmus der Accounts
+(`backend/diurnal.py`) wirkt nur über das Stream-Gate auf die Miner-Prozesse; der Hauptaccount
+schläft ab 01:03–01:53 Uhr für 7 h ± 20 min, also spätestens bis 09:13 Uhr. Das Badge-Modul
+prüft nur seine eigene Ruhezeit (`QUEST_QUIET`). Mit der am 13.12. auf 03:00–09:00 Uhr
+verschobenen Ruhezeit (damals ohne Abgleich mit dem Rhythmus empfohlen) schaute es am 14.12.
+von 02:03 bis 02:37 Uhr „Merlies", während der Hauptaccount seit 01:11 Uhr schlief. Der Nutzer
+hat deshalb 00:00–09:15 Uhr gewählt: nachts wird gar nicht geschaut, jedes mögliche
+Schlaf-Fenster ist gedeckt. Gesetzt per `PUT /api/quest/config` (nur das Feld `quiet` hat sich
+geändert; wirkt ohne Neustart). Geprüft: Der Zeitplan des laufenden Moduls rechnet den ersten
+Great Ball jetzt für 15.12., 09:37 Uhr (vorher 00:40 Uhr). Die Ablauf-Simulation mit dem Stand
+vom 14.12. meldet keine Schauminute zwischen 00:00 und 09:15 Uhr, die erste um 09:16 Uhr.
+Hochrechnung: Great Balls 15.12. 09:35 | 17.12. 09:58 | 19.12. 10:21 Uhr, alles fertig am
+21.12. um 11:04 Uhr (mit 03:00–09:00 Uhr wäre es 02:03 Uhr gewesen, also rund neun Stunden
+später). Die Sitzungen liegen täglich zwischen 09:15 und etwa 11:10 Uhr. Welches Pokémon ein
+Ball liefert, ist dabei angenommen. Vor künftigen Änderungen an der Ruhezeit gegen das
+Schlaf-Fenster prüfen.
+
 **Bekannt, nicht behoben:**
+- Die Ruhezeit sperrt das Schauen und die Streak-Rettung, nicht die Abfragen des Moduls (so
+  gebaut am 12.12.: „der Stand wird weiter gepflegt"). Es fragt auch nachts alle 5 Minuten
+  Inventar und Linien-Auswahl ab, alle 30 Minuten Abzeichen, Emote-Kisten und Watch-Streaks,
+  alle 6 Stunden die Kampagnenliste. In der Simulation waren das 285 Abfragen in einer
+  Ruhezeit von 9 h 15 min. Am 14.12. dem Nutzer vorgeschlagen, in der Ruhezeit auch die
+  Abfragen ruhen zu lassen; Entscheidung steht aus.
+- Der Planer kennt die Ruhezeit nicht. Liegt das nächste Fensterende in der Ruhezeit, nennt
+  die Kopfzeile bis zu deren Beginn das Fensterende als Weiter-Zeit (14.12. abends „weiter
+  00:19 Uhr", tatsächlich 09:15 Uhr). Ab Beginn der Ruhezeit stimmt die Anzeige. Bei
+  gleichbleibender Ruhezeit selten, weil Fenster nur außerhalb beginnen und 24 Stunden später
+  enden.
 - „D&D Red Dragon Badge" zählt laut Kampagnentext nur auf dem Kanal /dnd. Die Suche fragt nur
   Kanäle aus dem Verzeichnis der Kategorie, nicht den im Text genannten (am 14.12. angeboten,
   vom Nutzer nicht gewählt).
@@ -655,4 +686,5 @@ hieß es wieder „alle Lanes für heute voll".
 **Skill berichtigt:** `unraid-container-recreate` nennt keine Uhrzeiten mehr, sondern verweist
 auf das Memory `infra-zeitplan-stolperfallen` und nennt die Befehle zum Nachlesen am Host.
 
-Stand: 194 Tests, rund 70 Sekunden. Laufend: Image `1e850d6`, nichts nachgeladen.
+Stand: 194 Tests, rund 70 Sekunden. Laufend: Image `1e850d6`, nichts nachgeladen; Ruhezeit
+00:00–09:15 Uhr (Einstellung in der Datenbank).
