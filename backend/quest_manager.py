@@ -111,7 +111,9 @@ class QuestManager(threading.Thread):
         self.streaks: list = []         # quest.parse_streaks()
         self._rescue_tried: dict = {}   # channel_id -> monotonic (Rettungsversuch)
         self._usage: "dict | None" = None   # {"date", "minutes"}: Schauminuten heute
-        self.pause: "dict | None" = None    # {"until", "reason"}: Ruhezeit/Tageslimit
+        self.pause: "dict | None" = None    # {"until", "reason", "quiet"}: Ruhezeit/Tageslimit
+        self._poked = False             # Klick im Tab: die nächste Runde fragt auch in der Ruhezeit ab
+        self._refreshed_at: "datetime | None" = None    # letzter gelesener Stand (Inventar)
         self._links: dict = {}          # Spiel-Schlüssel -> {"connected", "ts"}
         self._want_links_until = 0.0    # monotonic: solange Verknüpfungen nachladen
         self._claim_tried: dict = {}    # group_id -> monotonic
@@ -142,8 +144,11 @@ class QuestManager(threading.Thread):
         self._wake.set()
 
     def poke(self):
-        """Nach Konfig-/UI-Änderung: nächste Runde sofort neu laden."""
-        self.last_refresh = 0.0
+        """Nach Konfig-/UI-Änderung: die nächste Runde lädt den Stand neu, auch wenn
+        er frisch ist. In der Ruhezeit ist das die einzige Runde, die bei Twitch
+        anfragt: ein Klick im Tab gilt."""
+        with self._lock:
+            self._poked = True
         self._wake.set()
 
     def run(self):
@@ -164,7 +169,9 @@ class QuestManager(threading.Thread):
             self.last_error = str(e)
             self._log(f"Fehler: {e}")
             logger.exception("quest tick failed")
-        if self.last_error:
+        # In der Ruhezeit wird nichts wiederholt: ein Fehler (etwa aus einer Runde nach
+        # einem Klick) bleibt lesbar, wächst aber nicht zum Alarm „Seit 180 min".
+        if self.last_error and not (self.pause or {}).get("quiet"):
             self._error_since = self._error_since or _now()
         else:
             self._error_since = None
@@ -307,13 +314,29 @@ class QuestManager(threading.Thread):
             self._load_state()
         if not self._log_loaded:
             self._load_log()
+        with self._lock:
+            poked, self._poked = self._poked, False
         if not cfg["enabled"]:
             if self.watch:
                 self._stop_watch("Modul deaktiviert")
             self.decision = None
+            self.pause = None
             return
         username = cfg["account"]
         self._username = username
+
+        # --- Ruhezeit: nichts schauen und von selbst nichts bei Twitch abfragen. Der
+        # Stand im Tab bleibt stehen, bis sie endet; nur ein Klick im Tab lädt ihn
+        # einmal neu (geschaut wird auch dann nicht).
+        until, why, quiet = self._pause_now(cfg)
+        if quiet and not poked:
+            self._hold(until, why, quiet)
+            return
+        if not quiet and (self.pause or {}).get("quiet"):
+            # Die Ruhezeit ist vorbei: ihre Anzeige fällt weg, bevor die erste Runde
+            # scheitern kann (sonst stünde „keine Abfragen" neben laufenden Versuchen).
+            self.pause = None
+            self.decision = None
         token, proxies, fp, ua_web = self._creds(username)
         now = _now()
         mono = time.monotonic()
@@ -323,27 +346,26 @@ class QuestManager(threading.Thread):
             self._refresh_badges(token, proxies, fp)
             self.last_badges = time.monotonic()
         interval = REFRESH_WATCHING if self.watch else REFRESH_IDLE
-        if mono - self.last_refresh >= interval:
+        if poked or mono - self.last_refresh >= interval:
             self._refresh(token, proxies, fp)
             self.last_refresh = time.monotonic()
         # Nach dem Inventar, damit begonnene Kampagnen nicht als neu gemeldet werden;
-        # findet die Liste Neues, wird das Inventar gleich noch einmal geladen.
+        # findet die Liste Neues, wird das Inventar gleich noch einmal geladen (in
+        # derselben Runde: in der Ruhezeit gibt es nach einem Klick keine zweite).
         if mono >= self.next_discovery:
             self._discover(token, proxies, fp)
+            if not self.last_refresh:
+                self._refresh(token, proxies, fp)
+                self.last_refresh = time.monotonic()
         self._probe(token, proxies, fp)
         self._probe_links(token, proxies, fp)
         self._sub_check(token, proxies, fp)
 
-        # --- Ruhezeit / Tageslimit: nichts schauen, Stand wird weiter gepflegt
-        until, why = quest.pause_until(_local_now(), quest.parse_quiet(cfg["quiet"]),
-                                       cfg["daily_minutes"], self._used_today())
+        # --- Tageslimit: nichts schauen, der Stand wird weiter gepflegt. (In der
+        # Ruhezeit kommt die Runde nur nach einem Klick im Tab bis hierher.)
+        until, why, quiet = self._pause_now(cfg)
         if until is not None:
-            if self.watch:
-                self._stop_watch(why)
-            resume = until.astimezone(timezone.utc)
-            self.pause = {"until": resume.isoformat(), "reason": why}
-            self.decision = quest.Decision("idle", resume_at=resume, reason=why)
-            self.resume_at = resume
+            self._hold(until, why, quiet)
             return
         self.pause = None
 
@@ -481,6 +503,27 @@ class QuestManager(threading.Thread):
                 self._ride_along(token, proxies, fp, now, cfg)
             self._player_tick(token, proxies, fp, ua_web)
 
+    def _pause_now(self, cfg) -> tuple:
+        """(bis wann, Grund, ist Ruhezeit), falls gerade nicht geschaut wird; sonst
+        (None, "", False)."""
+        local = _local_now()
+        quiet = quest.parse_quiet(cfg["quiet"])
+        until, why = quest.pause_until(local, quiet, cfg["daily_minutes"], self._used_today())
+        return until, why, quest.quiet_until(local, quiet) is not None
+
+    def _hold(self, until, why: str, quiet: bool):
+        """Ruhezeit oder Tageslimit: laufende Sitzung beenden und die Pause anzeigen."""
+        if self.watch:
+            self._stop_watch(why)
+        if quiet and not (self.pause or {}).get("quiet"):
+            # Beginn der Ruhezeit: was vorher schiefging (kein Live-Kanal, Netzfehler),
+            # wird jetzt nicht mehr versucht und soll nicht die Nacht über dastehen.
+            self.last_error = ""
+        resume = until.astimezone(timezone.utc)
+        self.pause = {"until": resume.isoformat(), "reason": why, "quiet": quiet}
+        self.decision = quest.Decision("idle", resume_at=resume, reason=why)
+        self.resume_at = resume
+
     def _ride_along(self, token, proxies, fp, now, cfg):
         """Die Sitzung läuft für eine Belohnung ohne Lane-Auswahl (Great Ball). Twitch
         zählt daneben die gerade gewählte Linie mit. Ist die für heute voll, eine freie
@@ -614,6 +657,7 @@ class QuestManager(threading.Thread):
             self.lanes = lanes
             self.selected = selected
             self._inventory_ids = inventory_ids
+            self._refreshed_at = _now()
             self.last_error = ""
             # abgelaufene Sperren vergessen
             now = _now()
@@ -1442,6 +1486,7 @@ class QuestManager(threading.Thread):
                 "last_error": self.last_error,
                 "last_refresh_age": (time.monotonic() - self.last_refresh)
                 if self.last_refresh else None,
+                "refreshed_at": self._refreshed_at.isoformat() if self._refreshed_at else None,
                 "log": quest.log_view(list(self.log)[-30:], _local_now()),
             }
 

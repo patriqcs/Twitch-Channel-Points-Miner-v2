@@ -118,6 +118,7 @@ class FakeTwitch:
         self.minute_log = []       # (Zeit, Kanal) je gemeldeter Player-Minute
         self.ops = []              # (Zeit, GQL-Operation)
         self.progress_asked = []   # (Zeit, Kanal) je Abfrage des Kanal-Fortschritts
+        self.wire = []             # (Zeit, GQL-Operation oder URL): alles, was ankam, in Reihenfolge
 
     # -------------------------------------------------------------- Zugriff
     def group(self, group_id) -> Group:
@@ -133,6 +134,10 @@ class FakeTwitch:
 
     def minutes_between(self, since, until) -> int:
         return sum(1 for t, _ in self.minute_log if since <= t < until)
+
+    def contacts(self, since, until) -> list:
+        """Jede Anfrage, die in dem Zeitraum bei Twitch ankam (GQL und Player)."""
+        return [what for t, what in self.wire if since <= t < until]
 
     # -------------------------------------------------------------- JSON-Formen
     def _self(self, g: Group, real: bool):
@@ -259,6 +264,7 @@ class FakeTwitch:
     def gql(self, op, query, variables):
         assert op in query, f"Operation {op} passt nicht zum Query-Text"
         self.ops.append((self.clock.now, op))
+        self.wire.append((self.clock.now, op))
         v = variables or {}
         if op == "ViewerRewardDropInventory":
             return self._inventory()
@@ -367,6 +373,7 @@ class FakeHttp:
         self.n = 0
 
     def get(self, url, params=None, headers=None, proxies=None, timeout=None):
+        self.twitch.wire.append((self.twitch.clock.now, url))
         if "usher.ttvnw.net" in url:
             login = url.rsplit("/", 1)[1][:-len(".m3u8")]
             ch = self.twitch.channels.get(login)
@@ -391,6 +398,7 @@ class FakeHttp:
         return _Resp(200, text=f"#EXTM3U\nhttps://video.fake/seg/{self.n}.ts\n")
 
     def post(self, url, data=None, headers=None, proxies=None, timeout=None):
+        self.twitch.wire.append((self.twitch.clock.now, url))
         self.twitch.player_event(json.loads(base64.b64decode(data["data"])))
         return _Resp(204)
 
@@ -442,19 +450,41 @@ class Sim:
         m._log = log
         return m
 
+    def setting(self, key: str, value: str):
+        """Eine Einstellung in der Datenbank ändern (ohne den Manager anzustoßen)."""
+        from sqlmodel import Session
+        from backend.db import engine
+        with Session(engine) as s:
+            self.quest.set_setting(s, key, value)
+            s.commit()
+
+    def outage(self, monkeypatch):
+        """Twitch fällt aus: jede GQL-Anfrage kommt an und scheitert. Gibt eine
+        Funktion zurück, die den Ausfall beendet."""
+        twitch, real = self.twitch, self.twitch.gql
+
+        def down(op, query, variables):
+            twitch.wire.append((twitch.clock.now, op))
+            raise RuntimeError("network error")
+        monkeypatch.setattr(twitch, "gql", down)
+        return lambda: monkeypatch.setattr(twitch, "gql", real)
+
     def restart(self):
         """Neuer Manager auf derselben Datenbank (Container-Neustart oder Neuladen)."""
         self.m = self._manager()
         self._free_since = None
 
-    def run(self, minutes=0, hours=0, days=0, until=None, coarse=False):
+    def run(self, minutes=0, hours=0, days=0, until=None, coarse=False, check=True):
         """Ticks wie die echte Schleife: alle 5 s beim Schauen, alle 30 s im Leerlauf.
         coarse=True (für Läufe über Tage) springt in Wartezeiten des Planers in
-        5-Minuten-Schritten bis genau zu dem Zeitpunkt, an dem er weitermachen will."""
+        5-Minuten-Schritten bis genau zu dem Zeitpunkt, an dem er weitermachen will.
+        check=False für Läufe, in denen Twitch absichtlich ausfällt (sonst gilt jeder
+        abgestürzte Tick als Fehler des Tests)."""
         end = until or self.clock.now + timedelta(minutes=minutes, hours=hours, days=days)
         while self.clock.now < end:
             self.m._cycle()
-            self._check()
+            if check:
+                self._check()
             self.clock.advance(self._step(coarse))
 
     def _step(self, coarse: bool) -> float:

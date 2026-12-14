@@ -883,7 +883,9 @@ export default function Quests() {
             <div className="text-xs text-zinc-400">
               Account {status?.account || cfg.account} · {openLanes.length} offen · {lockedLanes.length} gesperrt
               {usage && ` · heute ${usage.minutes}${usage.limit ? `/${usage.limit}` : ""} min geschaut`}
-              {status?.last_refresh_age != null && ` · Stand vor ${Math.round(status.last_refresh_age)} s`}
+              {status?.pause?.quiet
+                ? ` · ${status.refreshed_at ? `Stand von ${fmtTime(status.refreshed_at)}` : "noch kein Stand geladen"} · in der Ruhezeit keine Abfragen bei Twitch`
+                : status?.last_refresh_age != null && ` · Stand vor ${Math.round(status.last_refresh_age)} s`}
             </div>
             {status?.last_error && <div className="mt-1 text-xs text-rose-400">⚠ {status.last_error}</div>}
           </div>

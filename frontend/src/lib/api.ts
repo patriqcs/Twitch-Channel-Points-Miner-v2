@@ -492,7 +492,7 @@ export interface QuestStatus {
   } | null;
   selected_badge: string;
   streaks: QuestStreak[];
-  pause: { until: string; reason: string } | null;
+  pause: { until: string; reason: string; quiet?: boolean } | null;
   usage: { minutes: number; limit: number };
   decision: { action: string; reason: string; lane: string | null; resume_at: string | null } | null;
   alerts?: { level: "error" | "warn"; text: string }[];
@@ -505,6 +505,7 @@ export interface QuestStatus {
   resting?: boolean;
   last_error: string;
   last_refresh_age: number | null;
+  refreshed_at?: string | null;
   log: string[];
 }
 
