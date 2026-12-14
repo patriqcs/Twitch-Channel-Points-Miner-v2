@@ -8,8 +8,9 @@
 - **Reihenfolge von Hand:** `QUEST_ORDER` (Kampagnen-IDs), `PUT /api/quest/order`; Planer `campaign_rank`
   (gereihte zuerst, Rest nach Frist). UI: Ziehen oder Pfeile im Abschnitt „Wird gefarmt“.
 - **Tageslimit/Ruhezeit:** `QUEST_DAILY_MINUTES` (300), `QUEST_QUIET` (Vorgabe „02:00-08:00“, lokale Zeit; eingestellt seit 2026-12-14 „00:00-09:15“). Zähler
-  `QUEST_DAY_USAGE` zählt jede gemeldete Player-Minute pro Kalendertag (überlebt Neustarts). In der Pause wird
-  nichts geschaut, der Stand aber weiter gepflegt. **Achtung:** Limit unter dem Tagesziel einer Belohnung
+  `QUEST_DAY_USAGE` zählt jede gemeldete Player-Minute pro Kalendertag (überlebt Neustarts). Ist das Tageslimit
+  erreicht, wird nichts geschaut, der Stand aber weiter gepflegt. In der Ruhezeit fragt das Modul seit
+  2026-12-14 auch nichts mehr bei Twitch ab (ein Klick im Tab lädt den Stand einmal). **Achtung:** Limit unter dem Tagesziel einer Belohnung
   (z. B. 30 bei 60 min/Fenster) heißt „nie fertig“ – rollierende Fenster verfallen; der Zeitplan zeigt das.
 - **Sammlung:** `GET /api/quest/collection` (Besitz + Herkunft aus laufenden Kampagnen + Datum aus den
   Modul-Events, dazu „fehlt noch“). Klick legt ein Abzeichen im Chat an: `POST /api/quest/badge`
@@ -217,7 +218,9 @@ aus).
 - **Tag/Nacht-Rhythmus:** Jeder Account hat ein stabiles, pro Account versetztes
   Schlaf-Fenster in der tiefen Nacht (~23–02 Uhr Europe/Berlin, Default 7 h;
   `backend/diurnal.py`) — schläft → wird nicht hochgefahren, keine Offline-Präsenz,
-  wird beim Einschlafen gestoppt. Abend-Streams unberührt, patriqcs ausgenommen.
+  wird beim Einschlafen gestoppt. Abend-Streams unberührt. Ausgenommen sind alle
+  Accounts der Tarn-Ausnahmeliste (`COVER_EXCLUDE`, eingestellt „patriqcs"): der Miner des
+  Hauptaccounts läuft, solange der Kanal live ist, auch nachts.
   Konfigurierbar unter Einstellungen → „Tag/Nacht-Rhythmus".
 - **Farm-Slot-Schutz:** j4nkttv behält im Watch-Loop (max. 2 Kanäle) immer einen
   Slot — Tarn-Kanäle mit frischer Watch-Streak können ihn nicht mehr verdrängen
@@ -605,7 +608,7 @@ Abweichung zwischen Image und laufendem Code ist weg.
 
 Stand: 169 Tests, gut 50 Sekunden. Laufend: Image `cf0ebb2`, nichts nachgeladen.
 
-## 2026-12-14: erste Nacht nach den Änderungen; Backup-Fenster im Ausroll-Skript berichtigt; Ruhezeit 00:00–09:15 Uhr
+## 2026-12-14: erste Nacht nach den Änderungen; Backup-Fenster im Ausroll-Skript berichtigt; Ruhezeit 00:00–09:15 Uhr, jetzt ohne Abfragen
 
 **Nacht 13./14.12. (aus dem Container-Log):** Start 00:18:10 Uhr, wie die Kopfzeile es
 angekündigt hatte. Great Ball Tag 2/3 voll um 00:39 Uhr, Pliprin Tag 2/3 um 00:54 Uhr auf
@@ -649,31 +652,99 @@ erscheinen erledigte Belohnungen aus der Kampagnenliste zunächst mit Platzhalte
 (WoTSteve stand kurz mit 0/15 da). Geschaut wurde beide Male nichts; nach rund 50 Sekunden
 hieß es wieder „alle Lanes für heute voll".
 
-**Ruhezeit 00:00–09:15 Uhr (Entscheidung des Nutzers, 14.12. 19:22 Uhr; nur Einstellung):** Es
-gibt zwei Nachtregeln, die einander nicht kennen. Der Tag/Nacht-Rhythmus der Accounts
-(`backend/diurnal.py`) wirkt nur über das Stream-Gate auf die Miner-Prozesse; der Hauptaccount
-schläft ab 01:03–01:53 Uhr für 7 h ± 20 min, also spätestens bis 09:13 Uhr. Das Badge-Modul
-prüft nur seine eigene Ruhezeit (`QUEST_QUIET`). Mit der am 13.12. auf 03:00–09:00 Uhr
-verschobenen Ruhezeit (damals ohne Abgleich mit dem Rhythmus empfohlen) schaute es am 14.12.
-von 02:03 bis 02:37 Uhr „Merlies", während der Hauptaccount seit 01:11 Uhr schlief. Der Nutzer
-hat deshalb 00:00–09:15 Uhr gewählt: nachts wird gar nicht geschaut, jedes mögliche
-Schlaf-Fenster ist gedeckt. Gesetzt per `PUT /api/quest/config` (nur das Feld `quiet` hat sich
-geändert; wirkt ohne Neustart). Geprüft: Der Zeitplan des laufenden Moduls rechnet den ersten
-Great Ball jetzt für 15.12., 09:37 Uhr (vorher 00:40 Uhr). Die Ablauf-Simulation mit dem Stand
-vom 14.12. meldet keine Schauminute zwischen 00:00 und 09:15 Uhr, die erste um 09:16 Uhr.
-Hochrechnung: Great Balls 15.12. 09:35 | 17.12. 09:58 | 19.12. 10:21 Uhr, alles fertig am
-21.12. um 11:04 Uhr (mit 03:00–09:00 Uhr wäre es 02:03 Uhr gewesen, also rund neun Stunden
-später). Die Sitzungen liegen täglich zwischen 09:15 und etwa 11:10 Uhr. Welches Pokémon ein
-Ball liefert, ist dabei angenommen. Vor künftigen Änderungen an der Ruhezeit gegen das
-Schlaf-Fenster prüfen.
+**Ruhezeit 00:00–09:15 Uhr (Entscheidung des Nutzers, 14.12. 19:22 Uhr; nur Einstellung):** Die
+Ruhezeit des Badge-Moduls (`QUEST_QUIET`) ist für den Hauptaccount die einzige Nachtregel. Mit
+der am 13.12. auf 03:00–09:00 Uhr verschobenen Ruhezeit schaute das Modul am 14.12. von 02:03
+bis 02:37 Uhr „Merlies". Der Nutzer hat danach 00:00–09:15 Uhr gewählt: nachts schaut das Modul
+gar nicht. Gesetzt per `PUT /api/quest/config` (nur das Feld `quiet` hat sich geändert; wirkt
+ohne Neustart). Geprüft: Der Zeitplan des laufenden Moduls rechnet den ersten Great Ball jetzt
+für 15.12., 09:37 Uhr (vorher 00:40 Uhr). Die Ablauf-Simulation mit dem Stand vom 14.12. meldet
+keine Schauminute zwischen 00:00 und 09:15 Uhr, die erste um 09:16 Uhr. Hochrechnung: Great
+Balls 15.12. 09:35 | 17.12. 09:58 | 19.12. 10:21 Uhr, alles fertig am 21.12. um 11:04 Uhr (mit
+03:00–09:00 Uhr wäre es 02:03 Uhr gewesen, also rund neun Stunden später). Die Sitzungen liegen
+täglich zwischen 09:15 und etwa 11:10 Uhr. Welches Pokémon ein Ball liefert, ist dabei
+angenommen. Die Ruhezeit nicht von selbst wieder lockern.
+
+**Berichtigt am 14.12. abends (Fehler in der Auskunft vom Nachmittag):** Hier stand zuerst, es
+gebe zwei Nachtregeln, der Hauptaccount schlafe nach dem Tag/Nacht-Rhythmus ab 01:03–01:53 Uhr
+und habe am 14.12. seit 01:11 Uhr geschlafen; die neue Ruhezeit decke „jedes mögliche
+Schlaf-Fenster". Das war aus der Formel in `backend/diurnal.py` gerechnet und nicht beobachtet.
+Der Rhythmus gilt für den Hauptaccount nicht: das Stream-Gate nimmt alle Accounts der
+Tarn-Ausnahmeliste aus (`cover.is_excluded` in `backend/stream_gate.py`, beim Einschlafen und
+beim Hochfahren; eingestellt ist „patriqcs"). Sein Miner läuft, solange der Kanal live ist,
+auch nachts, mit den kurzen Zufallspausen des Session-Churn. In der Nacht zum 14.12. stand er
+seit 00:48:54 Uhr, weil der Stream zu Ende war (Ereignis `stream_offline`). Die Entscheidung
+des Nutzers bleibt davon unberührt; die Begründung mit dem Schlaf-Fenster war falsch.
+
+**Ruhezeit ist Funkstille (14.12. abends, `7aeda16` und `5ec4b8d`, Entscheidung des Nutzers):** In
+der Ruhezeit stellt das Modul von sich aus keine Anfrage mehr an Twitch. Vorher hielt sie nur
+das Schauen und die Streak-Rettung an; Inventar und Linien-Auswahl (alle 5 Minuten), Abzeichen,
+Kisten und Streaks (alle 30 Minuten) und die Kampagnenliste (alle 6 Stunden) liefen weiter: 285
+Anfragen in einer Ruhezeit von 9 h 15 min in der Simulation, jetzt 0.
+- Die Ruhezeit wird am Anfang von `_tick` geprüft (`_pause_now`, `_hold`), vor den
+  Zugangsdaten und vor jeder Anfrage. Der Stand im Tab bleibt stehen, bis sie endet. Mit dem
+  Ende kommt in derselben Runde zuerst der frische Stand, dann plant das Modul und schaut.
+- Das Tageslimit bleibt, wie es war: nicht schauen, Stand weiter pflegen.
+- Ein Klick im Tab gilt auch in der Ruhezeit: alles, was `poke()` ruft („Jetzt
+  aktualisieren", jeder Schalter, jede gespeicherte Einstellung, Kampagne freigeben,
+  Reihenfolge, Linie von Hand), lädt den Stand genau einmal und vollständig (eine ganze
+  Pflegerunde, rund zehn Anfragen, samt selbsttätigem Einlösen und Kistenöffnen); geschaut
+  wird auch dann nicht. Das gilt ebenso für eine Einstellung per API. Abzeichen anlegen,
+  Kisten öffnen und Linie wählen sind eigene Befehle des Nutzers und laufen wie bisher. Grund
+  für die Lösung über `poke()`: `backend/routers/quest.py` lässt sich nicht nachladen.
+  `poke()` setzt nur noch eine Marke; `last_refresh` schreibt allein der Manager-Thread.
+- Neustart in der Ruhezeit (Auto-Update 06:45 Uhr, Backup am Montag): das Modul bleibt still.
+  Der Tab ist dann bis zum Ende der Ruhezeit leer („noch kein Stand geladen"), der Verlauf
+  bleibt lesbar; ein Klick auf „Jetzt aktualisieren" füllt ihn in einer Runde (die
+  Kampagnenliste lädt das Inventar dafür in derselben Runde nach).
+- Fehler: Was vor der Ruhezeit schiefging („kein Live-Kanal"), wird mit ihrem Beginn
+  verworfen. Ein Fehler aus einer Klick-Runde bleibt lesbar, wächst aber nicht zum Alarm
+  „Seit … min", weil nichts wiederholt wird. Endet die Ruhezeit oder wird das Modul
+  ausgeschaltet, fällt ihre Anzeige weg, auch wenn die erste Runde danach scheitert.
+- Später bemerkt werden dadurch: neue Kampagnen, neue Abzeichen und Kisten, ausgesetzte
+  Watch-Streaks, einlösbare Belohnungen (alles erst mit dem Ende der Ruhezeit). Ein Sub, der
+  in der Ruhezeit abgeschlossen wird, lässt sich nicht messen („nicht eindeutig"): dafür
+  bräuchte es einen Blick kurz davor und kurz danach.
+- Sub-Messung berichtigt (`5ec4b8d`): Stieg der Zähler einer Vergleichs-Kampagne erst nach
+  einer Lücke ohne Abfragen, galt sie bisher als „nicht gezählt", und der späte Anstieg wurde
+  zusätzlich als eigener Sub gewertet. Jetzt gibt es dafür kein Urteil (`quest.sub_observe`).
+- Anzeige: `status.refreshed_at` (Zeit des letzten gelesenen Stands) und `pause.quiet`. Die
+  Statuszeile nennt in der Ruhezeit „Stand von … · in der Ruhezeit keine Abfragen bei Twitch"
+  statt des Alters in Sekunden.
+- Tests: zehn Ablauf-Tests in `tests/test_quest_flow.py` (Abschnitt „Ruhezeit") und einer in
+  `tests/test_quest_subs.py`. Das nachgestellte Twitch führt dafür ein Protokoll aller
+  Anfragen, GQL und Player (`FakeTwitch.wire`, `contacts()`), und kann ausfallen
+  (`Sim.outage`). 20 Gegenproben am Code wurden alle erkannt.
+- Unabhängige Prüfung vor dem Ausrollen (Subagent, eigene Läufe in einer Kopie): kein Weg
+  gefunden, auf dem das Modul in der Ruhezeit ohne Klick anfragt, auch nicht über die
+  Ansichten des offenen Tabs. Vier Nacharbeiten aus der Prüfung sind eingearbeitet: der
+  Fehlalarm über Nacht, der unvollständig ladende Klick nach einem Neustart, die stehen
+  bleibende Ruhezeit-Anzeige und der Fehlschluss der Sub-Messung.
+- Live: Am 14.12. von 21:36 bis 21:44 Uhr die Ruhezeit zur Probe auf „21:00-09:15“ gestellt (das
+  Speichern lädt den Stand einmal, 21:36:13 Uhr). In den folgenden 7,5 Minuten (15 Proben im
+  30-Sekunden-Takt) meldete der Status durchgehend `pause.quiet`, `refreshed_at` blieb bei
+  21:36:13 Uhr stehen (im normalen Leerlauf wäre um 21:41 Uhr die nächste Inventar-Abfrage
+  gekommen), keine Sitzung, kein Fehler. Der Tab zeigte „⏸ Ruhezeit – weiter in 11 h 38 min
+  (15.12., 09:15)“ und „Stand von 14.12., 21:36 · in der Ruhezeit keine Abfragen bei Twitch“.
+  Danach wieder „00:00-09:15“ (alle Einstellungen mit dem Stand von 19:22 Uhr verglichen:
+  gleich); seitdem lädt der Stand wieder. Abzeichen, Kisten und Kampagnenliste (30 Minuten bzw.
+  6 Stunden) lassen sich in so kurzer Zeit nicht einzeln beobachten; sie hängen im Code hinter
+  derselben Prüfung. Die erste echte Nacht ist die zum 15.12.
+
+**Durchsicht der anderen Hintergrunddienste (14.12., nur gelesen):** Keiner fragt derzeit von
+selbst mit dem Token des Hauptaccounts bei Twitch an. Stream-Gate und Proxy-Prüfung fragen ohne
+Account an. Heist, Chat-Einlösen und Web-Einlösen sind ausgeschaltet, und kein Account trägt
+eine ihrer Rollen. Eingeschaltet kennen sie weder Ruhezeit noch Schlaf-Fenster: Heist prüft
+jede Minute rund um die Uhr mit dem Token des ersten Joiner-Accounts, ob der Kanal live ist
+(`heist_manager._check_online`); Chat- und Web-Einlösen fragen alle 45 Sekunden die
+Punktestände ihrer Einlöse-Accounts ab (laut Durchsicht, von mir nicht nachgelesen).
 
 **Bekannt, nicht behoben:**
-- Die Ruhezeit sperrt das Schauen und die Streak-Rettung, nicht die Abfragen des Moduls (so
-  gebaut am 12.12.: „der Stand wird weiter gepflegt"). Es fragt auch nachts alle 5 Minuten
-  Inventar und Linien-Auswahl ab, alle 30 Minuten Abzeichen, Emote-Kisten und Watch-Streaks,
-  alle 6 Stunden die Kampagnenliste. In der Simulation waren das 285 Abfragen in einer
-  Ruhezeit von 9 h 15 min. Am 14.12. dem Nutzer vorgeschlagen, in der Ruhezeit auch die
-  Abfragen ruhen zu lassen; Entscheidung steht aus.
+- Mit dem Ende der Ruhezeit setzen die Abfragen jeden Tag zur selben Sekunde wieder ein (kein
+  Zufallsversatz). Dem Nutzer am 14.12. genannt.
+- Nach einem Ban-Signal stoppt das Auto-Pull nur den Miner. Das Badge-Modul prüft weder
+  `enabled` noch den Status des Accounts und nutzt den Token weiter; für Heist gilt dasselbe
+  (`heist.load_heist_accounts` filtert nur nach den Rollen).
 - Der Planer kennt die Ruhezeit nicht. Liegt das nächste Fensterende in der Ruhezeit, nennt
   die Kopfzeile bis zu deren Beginn das Fensterende als Weiter-Zeit (14.12. abends „weiter
   00:19 Uhr", tatsächlich 09:15 Uhr). Ab Beginn der Ruhezeit stimmt die Anzeige. Bei
@@ -686,5 +757,7 @@ Schlaf-Fenster prüfen.
 **Skill berichtigt:** `unraid-container-recreate` nennt keine Uhrzeiten mehr, sondern verweist
 auf das Memory `infra-zeitplan-stolperfallen` und nennt die Befehle zum Nachlesen am Host.
 
-Stand: 194 Tests, rund 70 Sekunden. Laufend: Image `1e850d6`, nichts nachgeladen; Ruhezeit
-00:00–09:15 Uhr (Einstellung in der Datenbank).
+Stand: 205 Tests, rund 90 Sekunden. Laufend: Image `1e850d6`, Quest-Modul und Frontend seit
+14.12. 21:34 Uhr nachgeladen auf `5ec4b8d`; das Auto-Update am 15.12. um 06:45 Uhr bringt das
+Image `5ec4b8d` (Build grün). Ruhezeit 00:00–09:15 Uhr (Einstellung in der Datenbank), seit
+`5ec4b8d` ohne Abfragen.
