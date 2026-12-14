@@ -649,7 +649,7 @@ erscheinen erledigte Belohnungen aus der Kampagnenliste zunächst mit Platzhalte
 (WoTSteve stand kurz mit 0/15 da). Geschaut wurde beide Male nichts; nach rund 50 Sekunden
 hieß es wieder „alle Lanes für heute voll".
 
-**Ruhezeit 00:00–09:15 Uhr (Entscheidung des Nutzers, 14.12. 19:25 Uhr; nur Einstellung):** Es
+**Ruhezeit 00:00–09:15 Uhr (Entscheidung des Nutzers, 14.12. 19:22 Uhr; nur Einstellung):** Es
 gibt zwei Nachtregeln, die einander nicht kennen. Der Tag/Nacht-Rhythmus der Accounts
 (`backend/diurnal.py`) wirkt nur über das Stream-Gate auf die Miner-Prozesse; der Hauptaccount
 schläft ab 01:03–01:53 Uhr für 7 h ± 20 min, also spätestens bis 09:13 Uhr. Das Badge-Modul
