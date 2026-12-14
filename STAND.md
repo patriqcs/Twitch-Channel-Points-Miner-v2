@@ -472,8 +472,9 @@ Schleifenrunde ist `_cycle()`.
 - `bin/rollout.sh`: volles Ausrollen (wartet auf den Image-Build, `update_container`,
   danach Pflicht-Prüfungen: Image-Stand, NET_ADMIN/tun, Ports, Startlog, WireGuard-Handshake,
   Mullvad-Gateway). Rollt nur aus, wenn kein Account läuft; `--wait` wartet darauf, `--force`
-  übergeht es, `--check` macht nur die Prüfungen. Meidet 10:00 Uhr (CA-Auto-Update) und
-  Mo 04:00–05:00 Uhr (Appdata-Backup).
+  übergeht es, `--check` macht nur die Prüfungen. Meidet Unraids Auto-Update (täglich
+  06:45 Uhr) und das Appdata-Backup (montags 07:30 Uhr und solange dessen Prozess läuft);
+  beide Zeiten liest das Skript vom Host (berichtigt am 14.12., siehe dort).
 - `bin/quest-hot.sh`: tauscht `backend/quest.py`, `backend/quest_manager.py` und das gebaute
   Frontend im laufenden Container und lädt das Quest-Modul neu; die Miner-Prozesse laufen
   weiter. Nur für gepushte Stände und nur, wenn sich seit dem laufenden Stand nichts anderes
@@ -602,3 +603,38 @@ Mit diesem Ausrollen ist auch `8619dbc` (Neulade-Modul, Skripte) im Container; d
 Abweichung zwischen Image und laufendem Code ist weg.
 
 Stand: 169 Tests, gut 50 Sekunden. Laufend: Image `cf0ebb2`, nichts nachgeladen.
+
+## 2026-12-14: erste Nacht nach den Änderungen; Backup-Fenster im Ausroll-Skript berichtigt
+
+**Nacht 13./14.12. (aus dem Container-Log):** Start 00:18:10 Uhr, wie die Kopfzeile es
+angekündigt hatte. Great Ball Tag 2/3 voll um 00:39 Uhr, Pliprin Tag 2/3 um 00:54 Uhr auf
+demselben Kanal (Pliprins Fenster öffnete erst 00:35 Uhr und zählte ab da mit): eine Sitzung,
+38 Minuten. Um 02:03 Uhr begann das Modul von selbst die neue Kampagne „Merlies" und schaltete
+das Abzeichen um 02:34 Uhr frei. 70 von 300 Minuten, keine Fehler. Der Linien-Test vom 13.12.
+hatte keine Nachwirkung: Pliprin zählte normal weiter. Nächster Start: 15.12., 00:19 Uhr.
+
+**Erster echter Neustart seit `cf0ebb2`:** Das Appdata-Backup hielt den Container am Montag um
+07:30:02 Uhr an und startete ihn um 07:30:03 Uhr wieder (3,2 MB, eine Sekunde). Das
+Herunterfahren dauerte 0,1 s, alle Manager-Threads ließen sich also beenden. Danach waren
+Tunnel, Ports und Startlog in Ordnung, und das Modul kam mit richtigem Stand hoch (verbrauchte
+Minuten, Fenster, Weiter-Zeit).
+
+**Fehler gefunden und behoben:** `bin/rollout.sh` sperrte montags 04:00–05:00 Uhr. Das Backup
+läuft aber seit 12.11. montags um 07:30 Uhr (am 14.12. bis 08:24 Uhr); die alte Zeit stammte
+aus dem Text des Skills `unraid-container-recreate`, nicht vom Host. Jetzt liest das Skript
+Zeit und Wochentag aus der Cron-Datei des Plugins (`MINER_BACKUP_CRON`; Listen, Bereiche,
+Sonntag als 0 oder 7), sperrt von 10 Minuten davor bis 15 Minuten danach und außerdem, solange
+`backup.php` läuft. Zwölf zusätzliche Testfälle (einer startet einen echten Prozess mit der
+Befehlszeile des Plugins); neun Verfälschungen des Skripts lassen je einen Test rot werden.
+Gegen den echten Host mit gestellter Uhrzeit geprüft: Mo 07:25 und 07:44 Uhr gesperrt,
+Di 07:25 und Mo 04:10 Uhr frei.
+
+**Bekannt, nicht behoben:**
+- Der Verlauf im Tab liegt nur im Speicher (60 Einträge) und ist nach jedem Neustart leer, also
+  jeden Montag ab 07:30 Uhr und nach jedem Ausrollen. Nachlesbar bleibt die Nacht über
+  `docker logs`, bis der Container neu erstellt wird.
+- Log-Zeile bei eintägigen Belohnungen: „Tag 0/1 voll" statt „Tag 1/1" (kosmetisch).
+- „D&D Red Dragon Badge" zählt laut Kampagnentext nur auf dem Kanal /dnd. Die Suche fragt nur
+  Kanäle aus dem Verzeichnis der Kategorie, nicht den im Text genannten.
+
+Stand: 181 Tests, rund 60 Sekunden. Laufend: Image `cf0ebb2`, nichts nachgeladen.

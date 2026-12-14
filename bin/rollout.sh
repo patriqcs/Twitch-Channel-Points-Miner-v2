@@ -24,6 +24,7 @@ IMAGE=ghcr.io/patriqcs/twitch-channel-points-miner-v2:latest
 UPDATE=/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container
 TEMPLATE=${MINER_TEMPLATE:-/boot/config/plugins/dockerMan/templates-user/my-$CT.xml}
 AUTO_UPDATE_CRON=${MINER_AUTO_UPDATE_CRON:-/boot/config/plugins/ca.update.applications/docker_update.cron}
+BACKUP_CRON=${MINER_BACKUP_CRON:-/boot/config/plugins/appdata.backup/appdata_backup.cron}
 # Dieselben Pfade wie im Workflow: nur Änderungen dort lösen einen Build aus.
 BUILD_PATHS=(Dockerfile.web docker-entrypoint-web.sh .dockerignore backend frontend
              TwitchChannelPointsMiner miner_runner.py run.py requirements.txt
@@ -113,9 +114,25 @@ fi
 # Unraid erstellt Container mit neuem Image täglich selbst neu (CA-Auto-Update, die
 # Uhrzeit steht in docker_update.cron) und stoppt montags 04:00-05:00 Uhr alle für
 # das Appdata-Backup: nicht dazwischenfunken. Gilt auch nach dem Warten mit --wait.
+# Trifft das Wochentags-Feld einer Cron-Zeile ("*", "1", "1,4", "1-5"; Sonntag ist
+# 0 oder 7) den Wochentag $2 (1-7, Montag = 1)? Unlesbares gilt als Treffer.
+cron_day_matches() {
+  local field=$1 day=$2 part lo hi
+  local -a parts
+  [ "$field" != "*" ] || return 0
+  IFS=, read -ra parts <<< "$field"
+  for part in "${parts[@]}"; do
+    [[ "$part" =~ ^([0-7])(-([0-7]))?$ ]] || return 0
+    lo=${BASH_REMATCH[1]}; hi=${BASH_REMATCH[3]:-$lo}
+    if [ "$day" -ge "$lo" ] && [ "$day" -le "$hi" ]; then return 0; fi
+    if [ "$day" = 7 ] && [ "$lo" = 0 ]; then return 0; fi
+  done
+  return 1
+}
+
 refuse_in_window() {
   [ "$MODE" != "--force" ] || return 0
-  local now_min dow cron_m cron_h diff
+  local now_min dow cron_m cron_h diff b_m b_h b_dow
   now_min=$((10#$(TZ=Europe/Berlin date +%H) * 60 + 10#$(TZ=Europe/Berlin date +%M)))
   dow=$(TZ=Europe/Berlin date +%u)
   read -r cron_m cron_h _ < <(on_host "grep -v '^#' $AUTO_UPDATE_CRON 2>/dev/null | head -1") || true
@@ -125,8 +142,17 @@ refuse_in_window() {
       die "Unraids Auto-Update läuft um $cron_h:$cron_m Uhr: etwas später noch einmal."
     fi
   fi
-  if [ "$dow" = 1 ] && [ "$now_min" -ge 235 ] && [ "$now_min" -le 305 ]; then
-    die "Appdata-Backup-Fenster (Mo 04:00-05:00 Uhr)."
+  # Das Appdata-Backup hält jeden Container kurz an. Wann es beginnt, steht auf dem
+  # Host; wie lange es läuft, schwankt, deshalb zählt danach der Prozess selbst.
+  read -r b_m b_h _ _ b_dow _ < <(on_host "grep -v '^#' $BACKUP_CRON 2>/dev/null | head -1") || true
+  if [[ "${b_m:-}" =~ ^[0-9]+$ && "${b_h:-}" =~ ^[0-9]+$ ]] && cron_day_matches "${b_dow:-*}" "$dow"; then
+    diff=$((now_min - (10#$b_h * 60 + 10#$b_m)))
+    if [ "$diff" -ge -10 ] && [ "$diff" -le 15 ]; then
+      die "Das Appdata-Backup beginnt um $(printf '%d:%02d' "$((10#$b_h))" "$((10#$b_m))") Uhr und hält den Container an: etwas später noch einmal."
+    fi
+  fi
+  if on_host "pgrep -f 'appdata.backup/scripts/[b]ackup.php' >/dev/null"; then
+    die "Das Appdata-Backup läuft gerade und hält Container an: nach seinem Ende noch einmal."
   fi
 }
 refuse_in_window

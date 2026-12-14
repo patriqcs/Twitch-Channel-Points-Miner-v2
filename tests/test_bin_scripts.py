@@ -6,6 +6,7 @@ Die Skripte laufen echt (bash) in einem kleinen Wegwerf-Repo mit eigenem `origin
 nur in einem Wegwerf-Verzeichnis statt im Container. Geprüft wird deshalb, was am
 Ende in den Dateien des „Containers" steht, nicht der Wortlaut der Befehle.
 """
+import contextlib
 import json
 import os
 import shutil
@@ -149,6 +150,9 @@ class World:
         (self.root / "template.xml").write_text(
             "<ExtraParams>--cap-add=NET_ADMIN --device=/dev/net/tun</ExtraParams>\n")
         (self.root / "cron").write_text("# Kommentar\n45 6 * * * /usr/local/emhttp/x >/dev/null\n")
+        (self.root / "backup.cron").write_text(
+            "# Appdata.Backup cron settings\n30 7 * * 1 php /usr/local/emhttp/plugins/"
+            "appdata.backup/scripts/backup.php scheduled > /dev/null 2>&1\n")
         for name, body in STUBS.items():
             exe = self.stub / name
             exe.write_text(body)
@@ -186,7 +190,8 @@ class World:
                "MINER_CONTAINER": "ct", "MINER_APP_DIR": str(self.root / "app"),
                "MINER_STAGE_DIR": str(self.root / "stage"),
                "MINER_TEMPLATE": str(self.root / "template.xml"),
-               "MINER_AUTO_UPDATE_CRON": str(self.root / "cron")}
+               "MINER_AUTO_UPDATE_CRON": str(self.root / "cron"),
+               "MINER_BACKUP_CRON": str(self.root / "backup.cron")}
         return subprocess.run(["bash", str(self.repo / "bin" / script), *args], cwd=self.repo,
                               env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
@@ -426,7 +431,8 @@ def test_rollout_reports_a_container_that_came_up_with_the_wrong_image(world):
 @pytest.mark.parametrize("now, reason", [
     ("06 40 3", "Auto-Update"),          # Unraid erstellt um 06:45 Uhr selbst neu
     ("06 58 3", "Auto-Update"),
-    ("04 10 1", "Appdata-Backup"),       # montags 04:00-05:00 Uhr
+    ("07 22 1", "Appdata-Backup"),       # das Backup hält montags um 07:30 Uhr die Container an
+    ("07 41 1", "Appdata-Backup"),
 ])
 def test_rollout_keeps_out_of_unraids_own_maintenance_windows(world, now, reason):
     _built(world)
@@ -435,6 +441,65 @@ def test_rollout_keeps_out_of_unraids_own_maintenance_windows(world, now, reason
     res = world.run("rollout.sh")
 
     assert res.returncode == 1 and reason in res.stderr
+    assert world.recreated() == 0
+
+
+@pytest.mark.parametrize("now", [
+    "04 10 1",      # hier lag das Fenster, solange es fest im Skript stand
+    "07 25 2",      # dienstags läuft kein Backup
+    "08 30 1",      # montags, das Backup ist aber schon fertig
+])
+def test_rollout_takes_the_backup_time_from_the_host_not_from_a_fixed_window(world, now):
+    head = _built(world)
+    world.write("now", now + "\n")
+
+    res = world.run("rollout.sh")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert world.recreated() == 1 and f"Ausgerollt: {head[:7]}" in res.stdout
+
+
+@pytest.mark.parametrize("cron, now, refused", [
+    ("30 7 * * 1,4", "07 25 4", True),      # mehrere Tage
+    ("30 7 * * 1-5", "07 25 3", True),      # Bereich
+    ("30 7 * * 1-5", "07 25 6", False),
+    ("0 3 * * 0", "03 05 7", True),         # Sonntag heißt in cron 0 …
+    ("0 3 * * 7", "03 05 7", True),         # … oder 7
+    ("30 7 * * *", "07 25 6", True),        # täglich
+    ("30 7 * * mon", "07 25 6", True),      # unlesbarer Tag: lieber einmal zu oft warten
+])
+def test_rollout_understands_the_days_of_the_backup_schedule(world, cron, now, refused):
+    _built(world)
+    (world.root / "backup.cron").write_text(f"{cron} php backup.php scheduled > /dev/null 2>&1\n")
+    world.write("now", now + "\n")
+
+    res = world.run("rollout.sh")
+
+    assert world.recreated() == (0 if refused else 1), res.stdout + res.stderr
+    assert ("Appdata-Backup" in res.stderr) == refused
+
+
+@contextlib.contextmanager
+def _backup_running():
+    """Ein echter Prozess mit der Befehlszeile, mit der cron das Backup-Plugin startet."""
+    proc = subprocess.Popen(
+        ["bash", "-c", 'exec -a "php /usr/local/emhttp/plugins/appdata.backup/scripts/backup.php '
+                       'scheduled" /bin/sleep 120'])
+    try:
+        yield
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_rollout_stays_away_while_the_backup_is_still_running(world):
+    _built(world)
+    world.write("now", "08 10 1\n")          # das Startfenster ist vorbei, das Backup läuft noch
+
+    with _backup_running():
+        res = world.run("rollout.sh")
+
+    assert res.returncode == 1 and "Appdata-Backup" in res.stderr, res.stdout + res.stderr
     assert world.recreated() == 0
 
 
