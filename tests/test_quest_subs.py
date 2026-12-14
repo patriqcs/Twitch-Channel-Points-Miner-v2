@@ -111,6 +111,28 @@ def test_counters_that_rose_across_a_long_blind_spot_give_no_verdict():
     assert "nicht eindeutig" in view["text"]
 
 
+def test_comparable_campaign_that_rose_during_a_blind_spot_gives_no_verdict():
+    # Kurz vor der Ruhezeit zählt der Sub für eine Kampagne. Bis zum nächsten Blick
+    # vergehen neun Stunden ohne Abfragen; dann ist auch die zweite gestiegen. Ob
+    # Twitch sie nachgezogen hat oder ein zweiter Sub dazukam, ist nicht zu sagen.
+    state = _state(pets=0, dog=0)
+    quest.sub_observe(state, {"pets": 1, "dog": 0}, META, NOW, complete=True)
+
+    notes = quest.sub_observe(state, {"pets": 1, "dog": 1}, META, _later(9 * 60), complete=True)
+
+    # Weder „nicht gezählt" noch ein zweites, eigenes Urteil für den späten Anstieg.
+    assert len(state["events"]) == 1
+    event = state["events"][-1]
+    assert event["state"] == "unclear" and event["not_counted"] == []
+    assert [c["id"] for c in event["unknown"]] == ["dog"]
+    assert [n for n in notes if "nicht eindeutig" in n] != []
+    view = quest.sub_measure_view(state, _later(9 * 60))
+    assert (view["state"], view["verified"]) == ("none", False)
+    # Auch ein weiterer Blick macht daraus kein „zählt für Dog, nicht für Pets".
+    quest.sub_observe(state, {"pets": 1, "dog": 1}, META, _later(9 * 60 + 6), complete=True)
+    assert len(state["events"]) == 1 and state["events"][-1]["state"] == "unclear"
+
+
 def test_unchanged_comparable_campaign_means_counted_once_only_after_a_second_look():
     state = _state(pets=0, dog=0)
 

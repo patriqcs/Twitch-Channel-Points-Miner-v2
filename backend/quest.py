@@ -1168,7 +1168,8 @@ def sub_observe(state: dict, counts: dict, meta: dict, now: datetime, complete: 
         if ev_at is None or now - ev_at > timedelta(hours=SUB_PENDING_HOURS):
             continue
         age, before = now - ev_at, (len(ev["counted"]), len(ev["pending"]),
-                                    sum(1 for c in ev["not_counted"] if c.get("confirmed")))
+                                    sum(1 for c in ev["not_counted"] if c.get("confirmed")),
+                                    len(ev.get("unknown") or []))
         for cid in [c for c in ev["pending"] if c in counts]:
             ev["pending"].remove(cid)
             n, need = counts[cid], (meta.get(cid) or {}).get("need") or 0
@@ -1190,10 +1191,19 @@ def sub_observe(state: dict, counts: dict, meta: dict, now: datetime, complete: 
                 old, n, _ = risen.pop(c["id"])
                 ev["not_counted"].remove(c)
                 ev["counted"].append(entry(c["id"], **{"from": old, "to": n}))
+            elif c["id"] in risen:
+                # Gestiegen, aber erst nach einer Beobachtungslücke gesehen (Ruhezeit
+                # ohne Abfragen, Neustart): nachgezogen oder ein zweiter Sub? Kein
+                # Urteil. Der Anstieg ist damit verbraucht; als eigener Sub gewertet,
+                # hieße es danach „zählt für diese, nicht für die erste".
+                risen.pop(c["id"])
+                ev["not_counted"].remove(c)
+                ev.setdefault("unknown", []).append(entry(c["id"]))
             elif age >= SUB_CONFIRM:
                 c["confirmed"] = True
         if before != (len(ev["counted"]), len(ev["pending"]),
-                      sum(1 for c in ev["not_counted"] if c.get("confirmed"))):
+                      sum(1 for c in ev["not_counted"] if c.get("confirmed")),
+                      len(ev.get("unknown") or [])):
             changed.append(ev)
 
     if risen:
