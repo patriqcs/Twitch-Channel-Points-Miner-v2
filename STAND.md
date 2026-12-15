@@ -654,7 +654,9 @@ erscheinen erledigte Belohnungen aus der Kampagnenliste zunächst mit Platzhalte
 hieß es wieder „alle Lanes für heute voll".
 
 **Ruhezeit 00:00–09:15 Uhr (Entscheidung des Nutzers, 14.12. 19:22 Uhr; nur Einstellung):** Die
-Ruhezeit des Badge-Moduls (`QUEST_QUIET`) ist für den Hauptaccount die einzige Nachtregel. Mit
+Ruhezeit des Badge-Moduls (`QUEST_QUIET`) ist für den Hauptaccount die einzige Nachtregel (am
+15.12. eingeschränkt: das gilt nur innerhalb von `twitch-miner-multi`, siehe Abschnitt
+2026-12-15). Mit
 der am 13.12. auf 03:00–09:00 Uhr verschobenen Ruhezeit schaute das Modul am 14.12. von 02:03
 bis 02:37 Uhr „Merlies". Der Nutzer hat danach 00:00–09:15 Uhr gewählt: nachts schaut das Modul
 gar nicht. Gesetzt per `PUT /api/quest/config` (nur das Feld `quiet` hat sich geändert; wirkt
@@ -733,8 +735,9 @@ Anfragen in einer Ruhezeit von 9 h 15 min in der Simulation, jetzt 0.
   derselben Prüfung. Die erste echte Nacht ist die zum 15.12. (Zwischenstand im Abschnitt
   2026-12-15).
 
-**Durchsicht der anderen Hintergrunddienste (14.12., nur gelesen):** Keiner fragt derzeit von
-selbst mit dem Token des Hauptaccounts bei Twitch an. Stream-Gate und Proxy-Prüfung fragen ohne
+**Durchsicht der anderen Hintergrunddienste im Container `twitch-miner-multi` (14.12., nur
+gelesen):** Von ihnen fragt derzeit keiner von selbst mit dem Token des Hauptaccounts bei
+Twitch an (außerhalb des Containers schon, siehe Abschnitt 2026-12-15). Stream-Gate und Proxy-Prüfung fragen ohne
 Account an. Heist, Chat-Einlösen und Web-Einlösen sind ausgeschaltet, und kein Account trägt
 eine ihrer Rollen. Eingeschaltet kennen sie weder Ruhezeit noch Schlaf-Fenster: Heist prüft
 jede Minute rund um die Uhr mit dem Token des ersten Joiner-Accounts, ob der Kanal live ist
@@ -794,8 +797,31 @@ ungeprüft. Aus dem Code gelesen, nicht beobachtet: Die Rettung geht der geplant
 und unterbricht auch eine laufende (`_start_rescue`), je Kanal 12 Minuten und höchstens alle
 6 Stunden; die Minuten zählen zum Tageslimit. Ist nach 09:15 Uhr einer der Kanäle live,
 kommen die hochgerechneten Zeiten je Rettung rund 12 Minuten später. In der Ruhezeit rettet
-das Modul nicht; das galt schon vor der Funkstille. Warum die Streaks am 14.12. ausgesetzt
-wurden, ist nicht untersucht.
+das Modul nicht; das galt schon vor der Funkstille. Ursache (am 15.12. geprüft): Alle sechs
+Kanäle stehen in der Streamer-Liste des alten Einzelkonto-Miners (nächster Absatz), der am
+14.12. ausgefallen war. Seit 15.12., 01:46 Uhr läuft er wieder und schaut die Kanäle selbst,
+sobald sie live sind; eine Rettung kann also auch von ihm kommen, und Modul und alter Miner
+können denselben Kanal gleichzeitig schauen (nicht untersucht).
+
+**Berichtigt am 15.12. (zweiter Fehler in derselben Auskunft): Der Hauptaccount ist nachts
+nicht still.** Auf demselben Host läuft außerhalb dieses Projekts ein alter Einzelkonto-Miner
+mit dem Hauptaccount (Container `Twitch-Channel-Points-Miner-v2`, Upstream-Image, eigene
+Streamer-Liste). Er kennt weder Stream-Gate noch Ruhezeit und schaut rund um die Uhr; am
+15.12. buchte er zwischen 02:01 und 05:03 Uhr 49 Punkte-Gutschriften. Die Sätze vom 14.12.
+„einzige Nachtregel des Hauptaccounts“ und „kein anderer Dienst fragt mit seinem Token an“
+gelten deshalb nur für den Container `twitch-miner-multi`; nur dessen Dienste hatte die
+Durchsicht erfasst. Die Funkstille nimmt die Abfragen des Badge-Moduls weg (in der Simulation
+285 je Nacht), nicht die Nacht-Aktivität des Kontos. Ob der alte Miner so bleibt, nachts
+pausiert oder das Konto ganz ins Multi-System wandert, entscheidet der Nutzer; hier ist
+nichts geändert.
+
+**Derselbe Null-Minuten-Fehler in beiden Minern:** Der alte Miner hing von 14.12., 07:50 Uhr
+bis 15.12., 01:46 Uhr in einer Neustart-Schleife: `ZeroDivisionError` in `utils.percentage`,
+wenn ein Drop im Inventar 0 Pflichtminuten hat. Der eigene Fork hat diesen Fehler seit 12.12.
+nicht mehr (`050358e`, am 15.12. im Code nachgelesen); im alten Container ist er nur umgangen
+(dort keine Drop-Verfolgung mehr). Vermutlich stammt das Drop aus einer Kampagne, die das
+Badge-Modul seit 12.12. für dasselbe Konto farmt (zeitlich passend, das einzelne Drop ist
+nicht bestimmt); dann kann es mit einer neuen Kampagne wiederkommen.
 
 Stand 15.12., 05:00 Uhr: keine Code-Änderung seit `5ec4b8d` (205 Tests). Laufend: Image
 `1e850d6`, Quest-Modul und Frontend nachgeladen auf `5ec4b8d`. Ruhezeit 00:00–09:15 Uhr.
