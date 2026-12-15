@@ -18,7 +18,8 @@
   geprüft 12.12. (pikachu und zurück auf unicorn-tachanka); Ablegen ungetestet.
 - **Watch-Streaks:** `batchGetWatchStreaks` alle 30 min, Reiter „Streaks“. `QUEST_STREAK_RESCUE` (an): ist ein Streak
   ausgesetzt und der Kanal live, schaut das Modul dort 12 min (eigene Watch-Sitzung `kind: rescue`, je Kanal
-  höchstens alle 6 h). **Ungeprüft**, ob Twitch das als Rettung wertet (am 12.12. war kein Streak ausgesetzt);
+  höchstens alle 6 h). **Ungeprüft**, ob Twitch das als Rettung wertet (am 12.12. war kein Streak ausgesetzt;
+  seit 14.12. sind es sechs, siehe Abschnitt 2026-12-15);
   der Web-Client kennt für die Rettung auch VOD-Nachschauen (`suspendedWatchStreaks.recoveryScope`).
 - **Spielgegenstände:** `rewards.isAccountConnected` steht nur in `dropsCampaign(id:)`, nicht in der Liste.
   `_probe_links` lädt den Stand je Spiel nach (nur solange der Filter „Spielgegenstände“ offen ist oder eine solche
@@ -729,7 +730,8 @@ Anfragen in einer Ruhezeit von 9 h 15 min in der Simulation, jetzt 0.
   Danach wieder „00:00-09:15“ (alle Einstellungen mit dem Stand von 19:22 Uhr verglichen:
   gleich); seitdem lädt der Stand wieder. Abzeichen, Kisten und Kampagnenliste (30 Minuten bzw.
   6 Stunden) lassen sich in so kurzer Zeit nicht einzeln beobachten; sie hängen im Code hinter
-  derselben Prüfung. Die erste echte Nacht ist die zum 15.12.
+  derselben Prüfung. Die erste echte Nacht ist die zum 15.12. (Zwischenstand im Abschnitt
+  2026-12-15).
 
 **Durchsicht der anderen Hintergrunddienste (14.12., nur gelesen):** Keiner fragt derzeit von
 selbst mit dem Token des Hauptaccounts bei Twitch an. Stream-Gate und Proxy-Prüfung fragen ohne
@@ -761,3 +763,39 @@ Stand: 205 Tests, rund 90 Sekunden. Laufend: Image `1e850d6`, Quest-Modul und Fr
 14.12. 21:34 Uhr nachgeladen auf `5ec4b8d`; das Auto-Update am 15.12. um 06:45 Uhr bringt das
 Image `5ec4b8d` (Build grün). Ruhezeit 00:00–09:15 Uhr (Einstellung in der Datenbank), seit
 `5ec4b8d` ohne Abfragen.
+
+## 2026-12-15: erste Nacht mit Funkstille (Zwischenstand 05:00 Uhr, nur gelesen)
+
+**Beobachtet um 04:58 Uhr** (`GET /api/quest/status` und Container-Log; der Lesezugriff löst
+keine Abfrage bei Twitch aus): Der letzte Stand ist von 23:59:26 Uhr (`refreshed_at`). Seither
+hat das Modul nichts geladen, 4 h 59 min lang; im Leerlauf lädt es das Inventar alle
+5 Minuten, das wären rund 60 Abfragen gewesen. Status „Ruhezeit“ mit `pause.quiet`, weiter um
+09:15 Uhr, keine Sitzung, kein Fehler, kein Alarm, 0 von 300 Minuten. Seit Mitternacht steht
+keine Zeile des Moduls im Container-Log und keine neue im Verlauf (letzter Eintrag 14.12.,
+23:04:50 Uhr). Der Tab zeigt den Stand von kurz vor Mitternacht: Great Ball und Pliprin stehen
+noch mit ihren um 00:19 und 00:35 Uhr abgelaufenen Fenstern da. Der Container läuft
+unverändert seit 14.12., 14:11 Uhr (Image `1e850d6`, nachgeladen `5ec4b8d`).
+
+**Noch nicht beobachtet** (Nachkontrolle ab etwa 10:30 Uhr; auf Wunsch des Nutzers nicht
+eingeplant):
+- 06:45 Uhr: Das Auto-Update erstellt den Container aus dem Image `5ec4b8d` neu. Erwartet: Das
+  Modul bleibt still, der Tab ist bis 09:15 Uhr leer („noch kein Stand geladen“), der Verlauf
+  bleibt lesbar.
+- 09:15 Uhr: erst der frische Stand, dann die Sitzung. Great Ball und Pliprin Tag 3/3
+  (Hochrechnung: gegen 09:36 Uhr), danach der nächste Great Ball und eine frei gewordene
+  Linie. Ob eine mitten in der Sitzung gewählte Linie sofort mitzählt, ist weiter ungeprüft.
+
+**Sechs Watch-Streaks sind ausgesetzt** (vom Modul am 14.12. zwischen 14:00 und 23:04 Uhr
+bemerkt, Werte 21 bis 113). Laut Twitch (`expires_at`) verfallen sie am 15.12. zwischen 13:57
+und 22:36 Uhr. Eine Rettungs-Sitzung gab es noch nicht (kein Eintrag im Verlauf); beim letzten
+Stand war keiner der sechs Kanäle live. Das ist die erste echte Gelegenheit, die
+Streak-Rettung zu beobachten; ob Twitch das Reinschauen als Rettung wertet, ist weiter
+ungeprüft. Aus dem Code gelesen, nicht beobachtet: Die Rettung geht der geplanten Sitzung vor
+und unterbricht auch eine laufende (`_start_rescue`), je Kanal 12 Minuten und höchstens alle
+6 Stunden; die Minuten zählen zum Tageslimit. Ist nach 09:15 Uhr einer der Kanäle live,
+kommen die hochgerechneten Zeiten je Rettung rund 12 Minuten später. In der Ruhezeit rettet
+das Modul nicht; das galt schon vor der Funkstille. Warum die Streaks am 14.12. ausgesetzt
+wurden, ist nicht untersucht.
+
+Stand 15.12., 05:00 Uhr: keine Code-Änderung seit `5ec4b8d` (205 Tests). Laufend: Image
+`1e850d6`, Quest-Modul und Frontend nachgeladen auf `5ec4b8d`. Ruhezeit 00:00–09:15 Uhr.
